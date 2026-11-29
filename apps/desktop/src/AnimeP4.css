@@ -519,3 +519,50 @@
   color: #c92f6c;
   overflow-wrap: anywhere;
 }
+
+/* 本地音色引擎：稍暖的粉紫，区分于在线音色的蓝色 */
+.fjk-voice-btn.is-local {
+  border-color: #f0b8d8;
+  color: #c92f6c;
+}
+
+.fjk-voice-btn.is-local.is-playing {
+  background: linear-gradient(180deg, #ff7ab8, #f0479a);
+  border-color: #c92f6c;
+  color: #ffffff;
+}
+
+.fjk-voice-engine {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.fjk-voice-engine-btn {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid #dfe6f0;
+  background: #ffffff;
+  color: #5b6577;
+  font: 600 11px 'Microsoft YaHei UI', system-ui, sans-serif;
+  cursor: pointer;
+  transition: background 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.fjk-voice-engine-btn.is-active {
+  border-color: #7ab6ff;
+  background: linear-gradient(180deg, #eaf4ff, #d8ebff);
+  color: #0b6fd8;
+}
+
+.fjk-voice-root {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  width: 100%;
+}
+
+.fjk-voice-root input {
+  flex: 1;
+  min-width: 0;
+}

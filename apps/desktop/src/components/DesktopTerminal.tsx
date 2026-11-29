@@ -35,7 +35,7 @@ import { PersonaCard } from './PersonaCard'
 import { GuardCard } from './GuardCard'
 import { MemoryCard } from './MemoryCard'
 import { MusicPlayer } from './MusicPlayer'
-import { VoiceBar, VoiceToggle } from './VoiceBar'
+import { VoiceBar, VoiceCard } from './VoiceBar'
 import { resetSetup } from '../system/setupState'
 
 import type {
@@ -828,7 +828,7 @@ export function DesktopTerminal() {
 
             <MemoryCard />
 
-            <VoiceToggle />
+            <VoiceCard />
 
             <PersonaCard
               onApplied={async () => {

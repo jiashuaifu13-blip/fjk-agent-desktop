@@ -8,6 +8,7 @@ mod gateway_launch;
 mod gateway_repair;
 mod guard;
 mod housekeeping;
+mod local_tts;
 mod onboarding;
 mod openclaw_auth;
 mod openclaw_cli;
@@ -53,7 +54,7 @@ pub fn run() {
     #[cfg(windows)]
     ensure_single_instance();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(|app| {
             /*
              * 把随安装包分发的 fjkctl.exe 释放到用户目录（%APPDATA%\com.fjk.agent\bin）。
@@ -161,6 +162,12 @@ pub fn run() {
             voice::voice_speak,
             voice::voice_open_cache,
             voice::voice_clear_cache,
+            local_tts::voice_local_status,
+            local_tts::voice_local_start,
+            local_tts::voice_local_stop,
+            local_tts::voice_local_speak,
+            local_tts::voice_local_set_root,
+            local_tts::voice_local_open_dir,
             openclaw_auth::openclaw_auth_list,
             openclaw_auth::openclaw_save_api_key,
             provider_models::provider_list_models,
@@ -177,6 +184,13 @@ pub fn run() {
             policy_file::policy_open,
             policy_file::policy_reveal,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            // 退出时结束本地音色引擎，避免 1.5 GB 的 Python 进程常驻
+            local_tts::kill_server();
+        }
+    });
 }

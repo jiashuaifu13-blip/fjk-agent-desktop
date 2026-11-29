@@ -15,7 +15,10 @@ function requestPetAction(source: string, action: string | null): void {
   }
 }
 
-type Phase = 'idle' | 'loading' | 'playing'
+type Phase = 'idle' | 'loading' | 'starting' | 'playing'
+
+/** 朗读引擎：edge = 微软在线音色；local = 本机 GPT-SoVITS 微调音色。 */
+export type VoiceEngine = 'edge' | 'local'
 
 function hasTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -39,17 +42,39 @@ function voiceEnabled(): boolean {
   }
 }
 
+function voiceEngine(): VoiceEngine {
+  try {
+    return window.localStorage.getItem('fjk-voice-engine') === 'local' ? 'local' : 'edge'
+  } catch {
+    return 'edge'
+  }
+}
+
+function setVoiceEngine(engine: VoiceEngine): void {
+  try {
+    window.localStorage.setItem('fjk-voice-engine', engine)
+  } catch {
+    // 忽略
+  }
+  window.dispatchEvent(new Event('fjk-voice-changed'))
+}
+
 export function VoiceBar({ text }: { text: string }) {
   const [phase, setPhase] = useState<Phase>('idle')
   const [duration, setDuration] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [enabled, setEnabled] = useState(() => voiceEnabled())
+  const [engine, setEngine] = useState<VoiceEngine>(() => voiceEngine())
 
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const urlRef = useRef<string | null>(null)
+  const slowTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
-    const onStorage = () => setEnabled(voiceEnabled())
+    const onStorage = () => {
+      setEnabled(voiceEnabled())
+      setEngine(voiceEngine())
+    }
     window.addEventListener('fjk-voice-changed', onStorage)
     return () => window.removeEventListener('fjk-voice-changed', onStorage)
   }, [])
@@ -58,6 +83,7 @@ export function VoiceBar({ text }: { text: string }) {
     () => () => {
       if (urlRef.current) URL.revokeObjectURL(urlRef.current)
       audioRef.current?.pause()
+      if (slowTimerRef.current) window.clearTimeout(slowTimerRef.current)
     },
     [],
   )
@@ -85,14 +111,21 @@ export function VoiceBar({ text }: { text: string }) {
 
     setPhase('loading')
 
+    // 本地引擎首次要拉起 Python，超过 2 秒就换个说法，别让用户以为卡死
+    if (engine === 'local') {
+      slowTimerRef.current = window.setTimeout(() => setPhase('starting'), 2000)
+    }
+
     try {
-      const buffer = (await invoke('voice_speak', { text: clean })) as ArrayBuffer
+      const buffer = (await invoke(engine === 'local' ? 'voice_local_speak' : 'voice_speak', {
+        text: clean,
+      })) as ArrayBuffer
 
       if (!buffer || buffer.byteLength === 0) {
         throw new Error('合成结果为空')
       }
 
-      const blob = new Blob([buffer], { type: 'audio/mpeg' })
+      const blob = new Blob([buffer], { type: engine === 'local' ? 'audio/wav' : 'audio/mpeg' })
       const url = URL.createObjectURL(blob)
       urlRef.current = url
 
@@ -117,8 +150,13 @@ export function VoiceBar({ text }: { text: string }) {
     } catch (err) {
       setPhase('idle')
       setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      if (slowTimerRef.current) {
+        window.clearTimeout(slowTimerRef.current)
+        slowTimerRef.current = null
+      }
     }
-  }, [phase, text])
+  }, [engine, phase, text])
 
   const stop = () => {
     audioRef.current?.pause()
@@ -130,16 +168,26 @@ export function VoiceBar({ text }: { text: string }) {
   if (!enabled) return null
 
   const label =
-    phase === 'loading' ? '…' : phase === 'playing' ? '❚❚' : duration ? `▶ ${Math.max(1, Math.round(duration))}″` : '🔊'
+    phase === 'loading'
+      ? '…'
+      : phase === 'starting'
+        ? '唤醒中…'
+        : phase === 'playing'
+          ? '❚❚'
+          : duration
+            ? `▶ ${Math.max(1, Math.round(duration))}″`
+            : '🔊'
+
+  const hint = error ?? (engine === 'local' ? '朗读这条回复（本地音色 · 大肥鱼）' : '朗读这条回复（Edge TTS）')
 
   return (
     <div className="fjk-voice-row">
       <button
         type="button"
-        className={`fjk-voice-btn${phase === 'playing' ? ' is-playing' : ''}`}
+        className={`fjk-voice-btn${phase === 'playing' ? ' is-playing' : ''}${engine === 'local' ? ' is-local' : ''}`}
         onClick={() => (phase === 'playing' ? stop() : void play())}
-        disabled={phase === 'loading'}
-        title={error ?? '朗读这条回复（Edge TTS）'}
+        disabled={phase === 'loading' || phase === 'starting'}
+        title={hint}
       >
         {label}
       </button>
@@ -149,9 +197,42 @@ export function VoiceBar({ text }: { text: string }) {
   )
 }
 
-/** 设置页里的语音开关（写在 localStorage，跨重启保留）。 */
-export function VoiceToggle() {
+interface LocalTtsStatus {
+  configured: boolean
+  ready: boolean
+  running: boolean
+  root: string
+  python: string
+  api: string
+  port: number
+  missing: string[]
+  detail: string
+}
+
+/** 设置页里的语音卡片：开关 + 引擎选择 + 本地引擎管理。 */
+export function VoiceCard() {
   const [enabled, setEnabled] = useState(() => voiceEnabled())
+  const [engine, setEngine] = useState<VoiceEngine>(() => voiceEngine())
+  const [status, setStatus] = useState<LocalTtsStatus | null>(null)
+  const [rootDraft, setRootDraft] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<string | null>(null)
+
+  const refresh = useCallback(async () => {
+    if (!hasTauri()) return
+
+    try {
+      const next = (await invoke('voice_local_status')) as LocalTtsStatus
+      setStatus(next)
+      setRootDraft(next.root)
+    } catch (error) {
+      setNote('读取本地引擎状态失败：' + (error instanceof Error ? error.message : String(error)))
+    }
+  }, [])
+
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
 
   const flip = () => {
     const next = !enabled
@@ -162,6 +243,53 @@ export function VoiceToggle() {
     }
     setEnabled(next)
     window.dispatchEvent(new Event('fjk-voice-changed'))
+  }
+
+  const pick = (next: VoiceEngine) => {
+    setVoiceEngine(next)
+    setEngine(next)
+    setNote(null)
+  }
+
+  const runLocal = async (action: 'voice_local_start' | 'voice_local_stop') => {
+    if (!hasTauri() || busy) return
+
+    setBusy(true)
+
+    try {
+      const next = (await invoke(action)) as LocalTtsStatus
+      setStatus(next)
+      setNote(action === 'voice_local_start' ? '本地引擎已启动' : '本地引擎已停止')
+    } catch (error) {
+      setNote('操作失败：' + (error instanceof Error ? error.message : String(error)))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const saveRoot = async () => {
+    if (!hasTauri() || busy || !rootDraft.trim()) return
+
+    setBusy(true)
+
+    try {
+      const next = (await invoke('voice_local_set_root', { root: rootDraft.trim() })) as LocalTtsStatus
+      setStatus(next)
+      setNote(next.ready ? '引擎路径已保存' : '引擎路径已保存，但目录里缺少文件')
+    } catch (error) {
+      setNote('保存失败：' + (error instanceof Error ? error.message : String(error)))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const openDir = async () => {
+    if (!hasTauri()) return
+    try {
+      await invoke('voice_local_open_dir')
+    } catch (error) {
+      setNote('打开失败：' + (error instanceof Error ? error.message : String(error)))
+    }
   }
 
   return (
@@ -177,9 +305,92 @@ export function VoiceToggle() {
           </button>
         </div>
 
-        <div className="fjk-persona-hint">
-          使用 Edge TTS（微软在线神经网络语音），需要联网；音频缓存在本机，重复内容不再请求。
+        <div className="fjk-voice-engine">
+          <button
+            type="button"
+            className={`fjk-voice-engine-btn${engine === 'edge' ? ' is-active' : ''}`}
+            onClick={() => pick('edge')}
+          >
+            在线音色 · Edge
+          </button>
+
+          <button
+            type="button"
+            className={`fjk-voice-engine-btn${engine === 'local' ? ' is-active' : ''}`}
+            onClick={() => pick('local')}
+          >
+            本地音色 · 大肥鱼
+          </button>
         </div>
+
+        <div className="fjk-persona-hint">
+          {engine === 'edge'
+            ? 'Edge TTS（微软在线神经网络语音），免费、需要联网；音频缓存在本机，重复内容不再请求。'
+            : '本机 GPT-SoVITS v2 微调音色：离线、需要显卡；首次朗读时自动启动引擎（约 20–60 秒），空闲 15 分钟自动退出。'}
+        </div>
+
+        {engine === 'local' && (
+          <>
+            <div className="fjk-persona-hint">
+              {status ? status.detail : '正在检测引擎…'}
+            </div>
+
+            {status && !status.ready && status.missing.length > 0 && (
+              <div className="fjk-persona-note">缺少：{status.missing.join('；')}</div>
+            )}
+
+            <div className="fjk-voice-root">
+              <input
+                value={rootDraft}
+                placeholder="引擎目录，例如 D:\\fjk-voice"
+                onChange={(event) => setRootDraft(event.target.value)}
+              />
+
+              <button
+                type="button"
+                className="fjk-persona-secondary"
+                disabled={busy || !rootDraft.trim()}
+                onClick={() => void saveRoot()}
+              >
+                保存路径
+              </button>
+            </div>
+
+            <div className="fjk-persona-actions">
+              <button
+                type="button"
+                className="fjk-persona-primary"
+                disabled={busy || !status?.ready}
+                onClick={() => void runLocal('voice_local_start')}
+              >
+                {busy ? '处理中…' : status?.running ? '重启引擎' : '启动引擎'}
+              </button>
+
+              <button
+                type="button"
+                className="fjk-persona-secondary"
+                disabled={busy || !status?.running}
+                onClick={() => void runLocal('voice_local_stop')}
+              >
+                停止引擎
+              </button>
+
+              <button type="button" className="fjk-persona-secondary" disabled={busy} onClick={() => void refresh()}>
+                重新检测
+              </button>
+
+              <button type="button" className="fjk-persona-secondary" disabled={busy} onClick={() => void openDir()}>
+                打开引擎目录
+              </button>
+            </div>
+
+            <div className="fjk-persona-hint">
+              版权提示：大肥鱼音色模型为 CC BY-NC 4.0（署名 尹紫鹭幻想社 / Bilibili），仅限个人非商业使用，不得随软件分发。
+            </div>
+          </>
+        )}
+
+        {note && <div className="fjk-persona-note">{note}</div>}
       </div>
     </div>
   )
