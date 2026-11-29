@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 
+import { splitSpeechSegments } from '../voice/document'
 import { voicePlayer, type PlayerState } from '../voice/player'
 import {
   autoReadEnabled,
+  fullReplyEnabled,
   hasTauri,
   setAutoReadEnabled,
+  setFullReplyEnabled,
   setVoiceEnabled,
   setVoiceEngine,
   voiceEnabled,
@@ -23,6 +26,9 @@ export function VoiceBar({ text, messageId }: { text: string; messageId?: string
   const idRef = useRef(messageId ?? `msg-${Math.random().toString(36).slice(2)}`)
 
   const id = messageId ?? idRef.current
+
+  // 只有多段文本才值得提供「完整朗读」；单段时那个按钮等价于 🔊
+  const segmentCount = useMemo(() => splitSpeechSegments(text).length, [text])
 
   useEffect(() => {
     const unsubscribe = voicePlayer.subscribe(setPlayerState)
@@ -70,11 +76,24 @@ export function VoiceBar({ text, messageId }: { text: string; messageId?: string
     }
   }, [id, phase, text])
 
+  const playFull = useCallback(async () => {
+    if (!hasTauri() || phase === 'loading') return
+
+    setError(null)
+
+    try {
+      await voicePlayer.playDocument({ id, text })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }, [id, phase, text])
+
   const stop = () => voicePlayer.stop()
 
   if (!enabled) return null
 
   const knownDuration = mine ? playerState.duration : voicePlayer.durationFor(id)
+  const progress = mine ? playerState.progress : null
 
   const label =
     phase === 'loading'
@@ -82,13 +101,17 @@ export function VoiceBar({ text, messageId }: { text: string; messageId?: string
         ? '唤醒中…'
         : '…'
       : phase === 'playing'
-        ? '❚❚'
+        ? progress
+          ? `❚❚ ${progress.done}/${progress.total}`
+          : '❚❚'
         : knownDuration
           ? `▶ ${Math.max(1, Math.round(knownDuration))}″`
           : '🔊'
 
   const hint =
     error ?? (engine === 'local' ? '朗读这条回复（本地音色 · 大肥鱼）' : '朗读这条回复（Edge TTS）')
+
+  const shownError = error ?? (mine ? playerState.error : null)
 
   return (
     <div className="fjk-voice-row">
@@ -102,7 +125,18 @@ export function VoiceBar({ text, messageId }: { text: string; messageId?: string
         {label}
       </button>
 
-      {error && <span className="fjk-voice-error">{error.slice(0, 80)}</span>}
+      {segmentCount > 1 && (
+        <button
+          type="button"
+          className="fjk-voice-btn fjk-voice-btn-full"
+          onClick={() => (phase === 'playing' && progress ? stop() : void playFull())}
+          title={`完整朗读全文（${segmentCount} 段，一个字都不少）`}
+        >
+          {phase === 'playing' && progress ? '❚❚ 全文' : `全文 ${segmentCount} 段`}
+        </button>
+      )}
+
+      {shownError && <span className="fjk-voice-error">{shownError.slice(0, 80)}</span>}
     </div>
   )
 }
@@ -139,11 +173,13 @@ const SPEED_PRESETS = [
 export function VoiceCard() {
   const [enabled, setEnabled] = useState(() => voiceEnabled())
   const [autoRead, setAutoRead] = useState(() => autoReadEnabled())
+  const [fullReply, setFullReply] = useState(() => fullReplyEnabled())
   const [engine, setEngine] = useState<VoiceEngine>(() => voiceEngine())
   const [status, setStatus] = useState<LocalTtsStatus | null>(null)
   const [rootDraft, setRootDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<string | null>(null)
+  const [playerError, setPlayerError] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     if (!hasTauri()) return
@@ -161,6 +197,15 @@ export function VoiceCard() {
     void refresh()
   }, [refresh])
 
+  // 自动朗读失败时（ownerId 是 null，消息上不会显示），卡片里要能看到原因
+  useEffect(() => {
+    const unsubscribe = voicePlayer.subscribe((state) => {
+      setPlayerError(state.error)
+    })
+
+    return unsubscribe
+  }, [])
+
   const flip = () => {
     const next = !enabled
     setVoiceEnabled(next)
@@ -175,6 +220,12 @@ export function VoiceCard() {
     if (!next) {
       voicePlayer.stop()
     }
+  }
+
+  const flipFullReply = () => {
+    const next = !fullReply
+    setFullReplyEnabled(next)
+    setFullReply(next)
   }
 
   const pickSpeed = async (speed: number) => {
@@ -276,6 +327,14 @@ export function VoiceCard() {
           >
             {autoRead ? '自动朗读：开' : '自动朗读：关'}
           </button>
+
+          <button
+            type="button"
+            className={`fjk-persona-secondary${fullReply ? ' is-on' : ''}`}
+            onClick={flipFullReply}
+          >
+            {fullReply ? '纯语音回复：开' : '纯语音回复：关'}
+          </button>
         </div>
 
         {autoRead && (
@@ -283,6 +342,12 @@ export function VoiceCard() {
             每次回复生成完会自动念出来（最多排队 2 条）；点任意 🔊 或再点一次开关即可停下。
           </div>
         )}
+
+        <div className="fjk-persona-hint">
+          {fullReply
+            ? '纯语音回复：长内容按段完整朗读，逐段合成、顺序播放，不丢字；分段校验不过会直接报错而不是少念。'
+            : '纯语音回复关闭时，自动朗读走轻量路径（只念一段，长文本可能念不全）；单条消息仍可用「全文 N 段」按钮完整朗读。'}
+        </div>
 
         <div className="fjk-voice-engine">
           <button
@@ -406,6 +471,7 @@ export function VoiceCard() {
         )}
 
         {note && <div className="fjk-persona-note">{note}</div>}
+        {playerError && <div className="fjk-persona-note">朗读失败：{playerError.slice(0, 120)}</div>}
       </div>
     </div>
   )

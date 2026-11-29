@@ -38,7 +38,9 @@ const LEGACY_STYLE: &str = "legacy";
 const START_TIMEOUT: Duration = Duration::from_secs(180);
 const SPEAK_TIMEOUT_SECS: u64 = 150;
 const IDLE_TIMEOUT_SECS: u64 = 15 * 60;
-const MAX_TEXT_CHARS: usize = 300;
+/// 单次请求上限。超长内容由前端分段后逐段调用——这里必须**报错**而不是截断：
+/// 静默截断会让「完整朗读」少念几千字却看不出来。
+const HARD_TEXT_CHARS: usize = 800;
 const MAX_AUDIO_BYTES: u64 = 32 * 1024 * 1024;
 const LOG_MAX_BYTES: u64 = 256 * 1024;
 
@@ -770,13 +772,28 @@ pub fn voice_local_speak(text: String) -> Result<tauri::ipc::Response, String> {
     Ok(tauri::ipc::Response::new(synth(&text)?))
 }
 
-/// 合成主流程（不含 Tauri 层，方便自测）。
-pub fn synth(text: &str) -> Result<Vec<u8>, String> {
-    let cleaned: String = text.trim().chars().take(MAX_TEXT_CHARS).collect();
+/// 校验收到的文本：不再静默截断，超长直接报错，让调用方分段。
+fn clamp_text(text: &str) -> Result<String, String> {
+    let cleaned: String = text.trim().chars().collect();
 
     if cleaned.is_empty() {
         return Err("文本为空".to_string());
     }
+
+    let length = cleaned.chars().count();
+
+    if length > HARD_TEXT_CHARS {
+        return Err(format!(
+            "文本太长（{length} 字，单次上限 {HARD_TEXT_CHARS} 字）；请分段后逐段朗读"
+        ));
+    }
+
+    Ok(cleaned)
+}
+
+/// 合成主流程（不含 Tauri 层，方便自测）。
+pub fn synth(text: &str) -> Result<Vec<u8>, String> {
+    let cleaned = clamp_text(text)?;
 
     let config = load_config();
     let paths = Paths::resolve(&config);
@@ -949,6 +966,26 @@ mod tests {
     fn hash_differs_per_style() {
         assert_ne!(hash_text("gentle::1.12::你好"), hash_text("cute::1.12::你好"));
         assert_ne!(hash_text("gentle::1.00::你好"), hash_text("gentle::1.12::你好"));
+    }
+
+    #[test]
+    fn overlong_text_is_rejected_not_truncated() {
+        let long = "诗".repeat(HARD_TEXT_CHARS + 1);
+
+        let error = clamp_text(&long).unwrap_err();
+
+        assert!(error.contains(&format!("{HARD_TEXT_CHARS} 字")));
+        assert!(error.contains("分段"));
+    }
+
+    #[test]
+    fn text_at_the_limit_is_accepted_whole() {
+        let exact = "诗".repeat(HARD_TEXT_CHARS);
+
+        let cleaned = clamp_text(&exact).unwrap();
+
+        // 一个字都不能少
+        assert_eq!(cleaned.chars().count(), HARD_TEXT_CHARS);
     }
 
     /// 真机联调：需要本机装好引擎（默认 D:\fjk-voice）。默认忽略，手动执行：

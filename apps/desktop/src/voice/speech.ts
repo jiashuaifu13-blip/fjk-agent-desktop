@@ -67,6 +67,18 @@ export function setAutoReadEnabled(enabled: boolean): void {
   writeFlag('fjk-voice-auto', enabled)
 }
 
+/**
+ * 纯语音回复：自动朗读时走「完整朗读」路径（分段、顺序、不丢字）。
+ * 关掉时是轻量路径——只念单段，长文本可能念不全，但快。
+ */
+export function fullReplyEnabled(): boolean {
+  return readFlag('fjk-voice-full-reply', false)
+}
+
+export function setFullReplyEnabled(enabled: boolean): void {
+  writeFlag('fjk-voice-full-reply', enabled)
+}
+
 export function setVoiceEnabled(enabled: boolean): void {
   writeFlag('fjk-voice-enabled', enabled)
 }

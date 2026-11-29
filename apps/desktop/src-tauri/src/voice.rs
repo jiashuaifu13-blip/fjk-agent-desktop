@@ -8,7 +8,9 @@ use serde::Serialize;
 
 const DEFAULT_VOICE: &str = "zh-CN-XiaoxiaoNeural";
 const TTS_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_TEXT_CHARS: usize = 300;
+/// 单次请求上限。超长内容由前端分段后逐段调用——这里必须报错而不是截断，
+/// 否则「完整朗读」少了字也看不出来。
+const HARD_TEXT_CHARS: usize = 800;
 const MAX_AUDIO_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Serialize)]
@@ -175,10 +177,18 @@ pub fn voice_status(app: tauri::AppHandle) -> VoiceStatus {
 /// 合成语音并返回 mp3 字节（走 IPC 二进制，前端建 Blob URL 播放）。
 #[tauri::command]
 pub fn voice_speak(app: tauri::AppHandle, text: String, voice: Option<String>) -> Result<tauri::ipc::Response, String> {
-    let cleaned: String = text.trim().chars().take(MAX_TEXT_CHARS).collect();
+    let cleaned: String = text.trim().chars().collect();
 
     if cleaned.is_empty() {
         return Err("文本为空".to_string());
+    }
+
+    let length = cleaned.chars().count();
+
+    if length > HARD_TEXT_CHARS {
+        return Err(format!(
+            "文本太长（{length} 字，单次上限 {HARD_TEXT_CHARS} 字）；请分段后逐段朗读"
+        ));
     }
 
     let voice = voice

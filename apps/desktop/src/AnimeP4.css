@@ -532,6 +532,17 @@
   color: #ffffff;
 }
 
+/* 「全文 N 段」：完整朗读入口，用中性色和主按钮区分 */
+.fjk-voice-btn-full {
+  border-color: #e3c8ff;
+  color: #8a4bd8;
+  font-weight: 500;
+}
+
+.fjk-voice-btn-full:hover:not(:disabled) {
+  background: #f7efff;
+}
+
 .fjk-voice-engine {
   display: flex;
   gap: 6px;
