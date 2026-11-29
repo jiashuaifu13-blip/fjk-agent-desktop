@@ -195,10 +195,93 @@ fn taskkill(pid: u32) {
     let _ = command.status();
 }
 
-/// 结束托管进程（pid 文件记录的那个），并清掉 pid。
+/// 进程映像是否为 python.exe（用于确认端口占用者确实是我们拉起的引擎）。
+fn is_python_pid(pid: u32) -> bool {
+    let mut command = Command::new("tasklist");
+    command
+        .arg("/FI")
+        .arg(format!("PID eq {pid}"))
+        .arg("/FO")
+        .arg("CSV")
+        .arg("/NH")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    match command.output() {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).to_lowercase().contains("python"),
+        Err(_) => false,
+    }
+}
+
+/// 找到监听 9880 的进程。
+///
+/// uv 建出来的 venv 里 `python.exe` 是个转发器：真正加载模型的是它的子进程。
+/// 只按 pid 文件杀转发器会留下孤儿进程（实测会一直占着显存），所以要按端口兜底。
+fn port_owner_pid() -> Option<u32> {
+    let mut command = Command::new("netstat");
+    command
+        .arg("-ano")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = command.output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+
+    for line in text.lines() {
+        if !line.contains(&format!(":{PORT} ")) || !line.contains("LISTENING") {
+            continue;
+        }
+
+        if let Some(pid) = line.split_whitespace().last().and_then(|value| value.parse::<u32>().ok()) {
+            return Some(pid);
+        }
+    }
+
+    None
+}
+
+/// 结束托管进程（pid 文件记录的那个 + 端口占用者），并清掉 pid。
 pub fn kill_server() {
-    if let Some(pid) = read_pid() {
+    let had_pid = read_pid();
+
+    if let Some(pid) = had_pid {
         taskkill(pid);
+    }
+
+    // 兜底：只有我们确实记录过 pid 时才按端口清孤儿，避免误杀别人的服务
+    if had_pid.is_some() {
+        for _ in 0..6 {
+            if !port_open() {
+                break;
+            }
+
+            let Some(owner) = port_owner_pid() else {
+                break;
+            };
+
+            if !is_python_pid(owner) {
+                break;
+            }
+
+            taskkill(owner);
+            std::thread::sleep(Duration::from_millis(350));
+        }
     }
 
     if let Ok(path) = pid_path() {
