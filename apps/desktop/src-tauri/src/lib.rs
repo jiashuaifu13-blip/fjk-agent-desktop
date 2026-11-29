@@ -168,6 +168,7 @@ pub fn run() {
             local_tts::voice_local_speak,
             local_tts::voice_local_set_root,
             local_tts::voice_local_set_style,
+            local_tts::voice_local_set_speed,
             local_tts::voice_local_open_dir,
             openclaw_auth::openclaw_auth_list,
             openclaw_auth::openclaw_save_api_key,

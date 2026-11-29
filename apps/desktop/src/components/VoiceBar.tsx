@@ -1,184 +1,94 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 
+import { voicePlayer, type PlayerState } from '../voice/player'
+import {
+  autoReadEnabled,
+  hasTauri,
+  setAutoReadEnabled,
+  setVoiceEnabled,
+  setVoiceEngine,
+  voiceEnabled,
+  voiceEngine,
+  type VoiceEngine,
+} from '../voice/speech'
 
-/** 通知桌宠播放/停止某个动作（由 usePetRuntime 的事件监听消费）。 */
-function requestPetAction(source: string, action: string | null): void {
-  try {
-    window.dispatchEvent(
-      new CustomEvent('fjk-pet-action', {
-        detail: action ? { source, action, active: true } : { source, active: false },
-      }),
-    )
-  } catch {
-    // 忽略
-  }
-}
-
-type Phase = 'idle' | 'loading' | 'starting' | 'playing'
-
-/** 朗读引擎：edge = 微软在线音色；local = 本机 GPT-SoVITS 微调音色。 */
-export type VoiceEngine = 'edge' | 'local'
-
-function hasTauri(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
-}
-
-/** 去掉情绪标记与代码块，避免把标记和代码念出来。 */
-function speakable(text: string): string {
-  return text
-    .replace(/\[\[mood:[^\]]*\]\]/gi, '')
-    .replace(/```[\s\S]*?```/g, '')
-    .replace(/`[^`]*`/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
-function voiceEnabled(): boolean {
-  try {
-    return window.localStorage.getItem('fjk-voice-enabled') !== 'off'
-  } catch {
-    return true
-  }
-}
-
-function voiceEngine(): VoiceEngine {
-  try {
-    return window.localStorage.getItem('fjk-voice-engine') === 'local' ? 'local' : 'edge'
-  } catch {
-    return 'edge'
-  }
-}
-
-function setVoiceEngine(engine: VoiceEngine): void {
-  try {
-    window.localStorage.setItem('fjk-voice-engine', engine)
-  } catch {
-    // 忽略
-  }
-  window.dispatchEvent(new Event('fjk-voice-changed'))
-}
-
-export function VoiceBar({ text }: { text: string }) {
-  const [phase, setPhase] = useState<Phase>('idle')
-  const [duration, setDuration] = useState<number | null>(null)
+export function VoiceBar({ text, messageId }: { text: string; messageId?: string }) {
+  const [enabled, setEnabledState] = useState(() => voiceEnabled())
+  const [engine, setEngineState] = useState<VoiceEngine>(() => voiceEngine())
+  const [playerState, setPlayerState] = useState<PlayerState>(() => voicePlayer.getState())
   const [error, setError] = useState<string | null>(null)
-  const [enabled, setEnabled] = useState(() => voiceEnabled())
-  const [engine, setEngine] = useState<VoiceEngine>(() => voiceEngine())
+  const [slow, setSlow] = useState(false)
 
-  const audioRef = useRef<HTMLAudioElement | null>(null)
-  const urlRef = useRef<string | null>(null)
-  const slowTimerRef = useRef<number | null>(null)
+  const idRef = useRef(messageId ?? `msg-${Math.random().toString(36).slice(2)}`)
+
+  const id = messageId ?? idRef.current
 
   useEffect(() => {
+    const unsubscribe = voicePlayer.subscribe(setPlayerState)
+
     const onStorage = () => {
-      setEnabled(voiceEnabled())
-      setEngine(voiceEngine())
+      setEnabledState(voiceEnabled())
+      setEngineState(voiceEngine())
     }
+
     window.addEventListener('fjk-voice-changed', onStorage)
-    return () => window.removeEventListener('fjk-voice-changed', onStorage)
+
+    return () => {
+      unsubscribe()
+      window.removeEventListener('fjk-voice-changed', onStorage)
+    }
   }, [])
 
-  useEffect(
-    () => () => {
-      if (urlRef.current) URL.revokeObjectURL(urlRef.current)
-      audioRef.current?.pause()
-      if (slowTimerRef.current) window.clearTimeout(slowTimerRef.current)
-    },
-    [],
-  )
+  // 本地引擎首次要拉起 Python：超过 2 秒就换个说法，别让人以为卡死
+  useEffect(() => {
+    if (playerState.status !== 'loading' || playerState.ownerId !== id || engine !== 'local') {
+      setSlow(false)
+      return
+    }
+
+    const timer = window.setTimeout(() => setSlow(true), 2000)
+
+    return () => {
+      window.clearTimeout(timer)
+      setSlow(false)
+    }
+  }, [engine, id, playerState.ownerId, playerState.status])
+
+  const mine = playerState.ownerId === id
+  const phase = mine ? playerState.status : 'idle'
 
   const play = useCallback(async () => {
     if (!hasTauri() || phase === 'loading') return
 
     setError(null)
 
-    // 已经合成过：直接重播
-    if (audioRef.current && urlRef.current) {
-      audioRef.current.currentTime = 0
-      await audioRef.current.play().catch(() => undefined)
-      setPhase('playing')
-      requestPetAction('voice', '碎碎念-对屏碎碎念')
-      return
-    }
-
-    const clean = speakable(text)
-
-    if (clean.length === 0) {
-      setError('这条消息没有可朗读的文本')
-      return
-    }
-
-    setPhase('loading')
-
-    // 本地引擎首次要拉起 Python，超过 2 秒就换个说法，别让用户以为卡死
-    if (engine === 'local') {
-      slowTimerRef.current = window.setTimeout(() => setPhase('starting'), 2000)
-    }
-
     try {
-      const buffer = (await invoke(engine === 'local' ? 'voice_local_speak' : 'voice_speak', {
-        text: clean,
-      })) as ArrayBuffer
-
-      if (!buffer || buffer.byteLength === 0) {
-        throw new Error('合成结果为空')
-      }
-
-      const blob = new Blob([buffer], { type: engine === 'local' ? 'audio/wav' : 'audio/mpeg' })
-      const url = URL.createObjectURL(blob)
-      urlRef.current = url
-
-      const audio = new Audio(url)
-      audioRef.current = audio
-
-      audio.addEventListener('loadedmetadata', () => {
-        if (Number.isFinite(audio.duration)) {
-          setDuration(audio.duration)
-        }
-      })
-
-      audio.addEventListener('ended', () => {
-        setPhase('idle')
-        requestPetAction('voice', null)
-      })
-      audio.addEventListener('pause', () => setPhase((current) => (current === 'playing' ? 'idle' : current)))
-
-      await audio.play()
-      setPhase('playing')
-      requestPetAction('voice', '碎碎念-对屏碎碎念')
+      await voicePlayer.playNow({ id, text })
     } catch (err) {
-      setPhase('idle')
       setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      if (slowTimerRef.current) {
-        window.clearTimeout(slowTimerRef.current)
-        slowTimerRef.current = null
-      }
     }
-  }, [engine, phase, text])
+  }, [id, phase, text])
 
-  const stop = () => {
-    audioRef.current?.pause()
-    if (audioRef.current) audioRef.current.currentTime = 0
-    setPhase('idle')
-    requestPetAction('voice', null)
-  }
+  const stop = () => voicePlayer.stop()
 
   if (!enabled) return null
 
+  const knownDuration = mine ? playerState.duration : voicePlayer.durationFor(id)
+
   const label =
     phase === 'loading'
-      ? '…'
-      : phase === 'starting'
+      ? slow
         ? '唤醒中…'
-        : phase === 'playing'
-          ? '❚❚'
-          : duration
-            ? `▶ ${Math.max(1, Math.round(duration))}″`
-            : '🔊'
+        : '…'
+      : phase === 'playing'
+        ? '❚❚'
+        : knownDuration
+          ? `▶ ${Math.max(1, Math.round(knownDuration))}″`
+          : '🔊'
 
-  const hint = error ?? (engine === 'local' ? '朗读这条回复（本地音色 · 大肥鱼）' : '朗读这条回复（Edge TTS）')
+  const hint =
+    error ?? (engine === 'local' ? '朗读这条回复（本地音色 · 大肥鱼）' : '朗读这条回复（Edge TTS）')
 
   return (
     <div className="fjk-voice-row">
@@ -186,7 +96,7 @@ export function VoiceBar({ text }: { text: string }) {
         type="button"
         className={`fjk-voice-btn${phase === 'playing' ? ' is-playing' : ''}${engine === 'local' ? ' is-local' : ''}`}
         onClick={() => (phase === 'playing' ? stop() : void play())}
-        disabled={phase === 'loading' || phase === 'starting'}
+        disabled={phase === 'loading'}
         title={hint}
       >
         {label}
@@ -213,13 +123,22 @@ interface LocalTtsStatus {
   style: string
   style_name: string
   styles: StyleInfo[]
+  speed: number
   missing: string[]
   detail: string
 }
 
+/** 语速预设：原速、默认、偏快。 */
+const SPEED_PRESETS = [
+  { value: 1.0, label: '原速' },
+  { value: 1.12, label: '正常' },
+  { value: 1.25, label: '偏快' },
+]
+
 /** 设置页里的语音卡片：开关 + 引擎选择 + 本地引擎管理。 */
 export function VoiceCard() {
   const [enabled, setEnabled] = useState(() => voiceEnabled())
+  const [autoRead, setAutoRead] = useState(() => autoReadEnabled())
   const [engine, setEngine] = useState<VoiceEngine>(() => voiceEngine())
   const [status, setStatus] = useState<LocalTtsStatus | null>(null)
   const [rootDraft, setRootDraft] = useState('')
@@ -244,13 +163,34 @@ export function VoiceCard() {
 
   const flip = () => {
     const next = !enabled
-    try {
-      window.localStorage.setItem('fjk-voice-enabled', next ? 'on' : 'off')
-    } catch {
-      // 忽略
-    }
+    setVoiceEnabled(next)
     setEnabled(next)
-    window.dispatchEvent(new Event('fjk-voice-changed'))
+  }
+
+  const flipAuto = () => {
+    const next = !autoRead
+    setAutoReadEnabled(next)
+    setAutoRead(next)
+
+    if (!next) {
+      voicePlayer.stop()
+    }
+  }
+
+  const pickSpeed = async (speed: number) => {
+    if (!hasTauri() || busy || speed === status?.speed) return
+
+    setBusy(true)
+
+    try {
+      const next = (await invoke('voice_local_set_speed', { speed })) as LocalTtsStatus
+      setStatus(next)
+      setNote(`语速已设为 ${next.speed.toFixed(2)}×`)
+    } catch (error) {
+      setNote('设置失败：' + (error instanceof Error ? error.message : String(error)))
+    } finally {
+      setBusy(false)
+    }
   }
 
   const pick = (next: VoiceEngine) => {
@@ -327,7 +267,22 @@ export function VoiceCard() {
           <button type="button" className="fjk-persona-secondary" onClick={flip}>
             {enabled ? '关闭语音' : '开启语音'}
           </button>
+
+          <button
+            type="button"
+            className={`fjk-persona-secondary${autoRead ? ' is-on' : ''}`}
+            disabled={!enabled}
+            onClick={flipAuto}
+          >
+            {autoRead ? '自动朗读：开' : '自动朗读：关'}
+          </button>
         </div>
+
+        {autoRead && (
+          <div className="fjk-persona-hint">
+            每次回复生成完会自动念出来（最多排队 2 条）；点任意 🔊 或再点一次开关即可停下。
+          </div>
+        )}
 
         <div className="fjk-voice-engine">
           <button
@@ -370,6 +325,26 @@ export function VoiceCard() {
                     onClick={() => void pickStyle(item.id)}
                   >
                     {item.name}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {status && (
+              <div className="fjk-voice-engine">
+                <span className="fjk-voice-speed-label">语速</span>
+
+                {SPEED_PRESETS.map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    className={`fjk-voice-engine-btn${
+                      Math.abs((status.speed ?? 1.12) - preset.value) < 0.01 ? ' is-active' : ''
+                    }`}
+                    disabled={busy}
+                    onClick={() => void pickSpeed(preset.value)}
+                  >
+                    {preset.label} {preset.value.toFixed(2)}×
                   </button>
                 ))}
               </div>

@@ -562,6 +562,18 @@
   width: 100%;
 }
 
+.fjk-voice-speed-label {
+  font: 600 11px 'Microsoft YaHei UI', system-ui, sans-serif;
+  color: #5b6577;
+  align-self: center;
+}
+
+.fjk-persona-secondary.is-on {
+  border-color: #7ab6ff;
+  background: linear-gradient(180deg, #eaf4ff, #d8ebff);
+  color: #0b6fd8;
+}
+
 .fjk-voice-root input {
   flex: 1;
   min-width: 0;

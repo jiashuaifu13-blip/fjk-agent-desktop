@@ -36,6 +36,7 @@ import { GuardCard } from './GuardCard'
 import { MemoryCard } from './MemoryCard'
 import { MusicPlayer } from './MusicPlayer'
 import { VoiceBar, VoiceCard } from './VoiceBar'
+import { useAutoRead } from '../voice/useAutoRead'
 import { resetSetup } from '../system/setupState'
 
 import type {
@@ -82,7 +83,7 @@ const MessageRow = memo(function MessageRow({
       </div>
 
       {message.role === 'assistant' && message.content.length > 0 && (
-        <VoiceBar text={message.content} />
+        <VoiceBar text={message.content} messageId={message.id} />
       )}
     </div>
   )
@@ -137,6 +138,9 @@ export function DesktopTerminal() {
     useState<ChatMessage[]>(
       [],
     )
+
+  // 生成结束时自动朗读最后一条回复（开关在设置里，默认关）
+  useAutoRead(messages, sending)
 
   const [
     input,

@@ -28,6 +28,11 @@ const DEFAULT_ROOT: &str = "D:\\fjk-voice";
 const DEFAULT_MODEL: &str = "da_fei_yu";
 /// 默认音色：大肥鱼 ssr / 人是猫 分支的「温柔」声线。
 const DEFAULT_STYLE: &str = "gentle";
+/// 默认语速。原速 1.0 读 47 字要 11.8 秒，偏慢；1.12 约 10.5 秒，接近闲聊节奏。
+const DEFAULT_SPEED: f32 = 1.12;
+/// 语速允许范围，防止配置写成 0 或离谱的值把引擎搞崩。
+const MIN_SPEED: f32 = 0.7;
+const MAX_SPEED: f32 = 1.6;
 /// 旧布局（`ref/dafeiyu_ref.wav`）当作一个叫 legacy 的音色。
 const LEGACY_STYLE: &str = "legacy";
 const START_TIMEOUT: Duration = Duration::from_secs(180);
@@ -87,6 +92,9 @@ pub struct LocalTtsConfig {
     /// 当前音色（对应 `styles/<id>/` 目录）。默认温柔声线。
     #[serde(default = "default_style")]
     pub style: String,
+    /// 语速倍率。1.0 是模型原速；实测原速偏慢，默认 1.12。
+    #[serde(default = "default_speed")]
+    pub speed: f32,
 }
 
 fn default_root() -> String {
@@ -101,12 +109,17 @@ fn default_style() -> String {
     DEFAULT_STYLE.to_string()
 }
 
+fn default_speed() -> f32 {
+    DEFAULT_SPEED
+}
+
 impl Default for LocalTtsConfig {
     fn default() -> Self {
         Self {
             root: default_root(),
             model: default_model(),
             style: default_style(),
+            speed: default_speed(),
         }
     }
 }
@@ -427,8 +440,20 @@ pub struct LocalTtsStatus {
     pub style: String,
     pub style_name: String,
     pub styles: Vec<StyleInfo>,
+    pub speed: f32,
     pub missing: Vec<String>,
     pub detail: String,
+}
+
+/// 配置里的语速夹到合法区间（老配置可能是别的值甚至是 0）。
+fn clamp_speed(config: &LocalTtsConfig) -> f32 {
+    let speed = config.speed;
+
+    if !speed.is_finite() {
+        return DEFAULT_SPEED;
+    }
+
+    speed.clamp(MIN_SPEED, MAX_SPEED)
 }
 
 fn status_of(config: &LocalTtsConfig) -> LocalTtsStatus {
@@ -467,6 +492,7 @@ fn status_of(config: &LocalTtsConfig) -> LocalTtsStatus {
                 name: style.name,
             })
             .collect(),
+        speed: clamp_speed(config),
         missing,
         detail,
     }
@@ -493,6 +519,23 @@ pub fn voice_local_set_style(style: String) -> Result<LocalTtsStatus, String> {
     }
 
     config.style = id;
+    save_config(&config)?;
+
+    Ok(status_of(&config))
+}
+
+#[tauri::command(async)]
+pub fn voice_local_set_speed(speed: f32) -> Result<LocalTtsStatus, String> {
+    if !speed.is_finite() {
+        return Err("语速不是有效数字".to_string());
+    }
+
+    if !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
+        return Err(format!("语速需要在 {MIN_SPEED}–{MAX_SPEED} 之间"));
+    }
+
+    let mut config = load_config();
+    config.speed = speed;
     save_config(&config)?;
 
     Ok(status_of(&config))
@@ -743,9 +786,10 @@ pub fn synth(text: &str) -> Result<Vec<u8>, String> {
 
     ensure_running(&config)?;
 
+    let speed = clamp_speed(&config);
     let dir = cache_dir()?;
-    // 缓存键带上音色：换声线后不会串音
-    let key = hash_text(&format!("{}::{}", style.id, cleaned));
+    // 缓存键带上音色与语速：换声线/改语速后不会放出上一版音频
+    let key = hash_text(&format!("{}::{speed:.2}::{cleaned}", style.id));
     let cached = dir.join(format!("{key}.wav"));
 
     if let Ok(meta) = fs::metadata(&cached) {
@@ -772,7 +816,7 @@ pub fn synth(text: &str) -> Result<Vec<u8>, String> {
         "temperature": 1.0,
         "text_split_method": "cut5",
         "batch_size": 1,
-        "speed_factor": 1.0,
+        "speed_factor": speed,
         "seed": -1,
         "media_type": "wav",
         "streaming_mode": false,
@@ -839,14 +883,31 @@ mod tests {
         assert_eq!(config.root, DEFAULT_ROOT);
         assert_eq!(config.model, DEFAULT_MODEL);
         assert_eq!(config.style, "gentle");
+        assert!((config.speed - 1.12).abs() < 1e-6);
     }
 
     #[test]
-    fn older_config_without_style_defaults_to_gentle() {
+    fn older_config_without_new_fields_gets_defaults() {
         let config: LocalTtsConfig =
             serde_json::from_str(r#"{"root":"E:\\voice","model":"demo"}"#).unwrap();
 
         assert_eq!(config.style, "gentle");
+        assert!((config.speed - DEFAULT_SPEED).abs() < 1e-6);
+    }
+
+    #[test]
+    fn speed_is_clamped_to_sane_range() {
+        let too_slow = LocalTtsConfig {
+            speed: 0.0,
+            ..LocalTtsConfig::default()
+        };
+        let too_fast = LocalTtsConfig {
+            speed: 9.0,
+            ..LocalTtsConfig::default()
+        };
+
+        assert!((clamp_speed(&too_slow) - MIN_SPEED).abs() < 1e-6);
+        assert!((clamp_speed(&too_fast) - MAX_SPEED).abs() < 1e-6);
     }
 
     #[test]
@@ -855,6 +916,7 @@ mod tests {
             root: "E:\\voice".to_string(),
             model: "demo".to_string(),
             style: "cute".to_string(),
+            speed: 1.25,
         };
 
         let text = serde_json::to_string(&config).unwrap();
@@ -863,6 +925,7 @@ mod tests {
         assert_eq!(back.root, "E:\\voice");
         assert_eq!(back.model, "demo");
         assert_eq!(back.style, "cute");
+        assert!((back.speed - 1.25).abs() < 1e-6);
     }
 
     #[test]
@@ -871,6 +934,7 @@ mod tests {
             root: "Z:\\definitely-not-here".to_string(),
             model: "none".to_string(),
             style: "gentle".to_string(),
+            speed: DEFAULT_SPEED,
         };
 
         let paths = Paths::resolve(&config);
@@ -883,7 +947,8 @@ mod tests {
 
     #[test]
     fn hash_differs_per_style() {
-        assert_ne!(hash_text("gentle::你好"), hash_text("cute::你好"));
+        assert_ne!(hash_text("gentle::1.12::你好"), hash_text("cute::1.12::你好"));
+        assert_ne!(hash_text("gentle::1.00::你好"), hash_text("gentle::1.12::你好"));
     }
 
     /// 真机联调：需要本机装好引擎（默认 D:\fjk-voice）。默认忽略，手动执行：
