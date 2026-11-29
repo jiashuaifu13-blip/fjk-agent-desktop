@@ -36,7 +36,9 @@ import { GuardCard } from './GuardCard'
 import { MemoryCard } from './MemoryCard'
 import { MusicPlayer } from './MusicPlayer'
 import { VoiceBar, VoiceCard } from './VoiceBar'
+import { IdentityCard } from './IdentityCard'
 import { useAutoRead } from '../voice/useAutoRead'
+import { displayName, useIdentity } from '../system/identity'
 import { resetSetup } from '../system/setupState'
 
 import type {
@@ -65,24 +67,34 @@ import {
 const MessageRow = memo(function MessageRow({
   message,
   measureKey,
+  agentName,
+  agentAvatar,
 }: {
   message: ChatMessage
   measureKey?: string
+  agentName: string
+  agentAvatar: string | null
 }) {
+  const isAssistant = message.role === 'assistant'
+
   return (
     <div
       className={`msg msg-${message.role}`}
       data-vms-key={measureKey}
     >
       <div className="msg-role">
-        {message.role === 'user' ? 'You' : 'Agent'}
+        {isAssistant && agentAvatar && (
+          <img className="msg-avatar" src={agentAvatar} alt={agentName} />
+        )}
+
+        <span>{isAssistant ? agentName : 'You'}</span>
       </div>
 
       <div className="msg-content">
         {message.content || '…'}
       </div>
 
-      {message.role === 'assistant' && message.content.length > 0 && (
+      {isAssistant && message.content.length > 0 && (
         <VoiceBar text={message.content} messageId={message.id} />
       )}
     </div>
@@ -141,6 +153,11 @@ export function DesktopTerminal() {
 
   // 生成结束时自动朗读最后一条回复（开关在设置里，默认关）
   useAutoRead(messages, sending)
+
+  // 对话里「Agent」显示成什么名字、配什么头像，都在设置里改
+  const identity = useIdentity()
+  const agentName = displayName(identity)
+  const agentAvatar = identity.avatarUrl
 
   const [
     input,
@@ -828,6 +845,8 @@ export function DesktopTerminal() {
           </div>
 
           <div className="connection-state-grid">
+            <IdentityCard />
+
             <GuardCard />
 
             <MemoryCard />
@@ -2078,7 +2097,13 @@ export function DesktopTerminal() {
           ? messages.slice(virtualRange.start, virtualRange.end)
           : messages
         ).map((m) => (
-          <MessageRow key={m.id} message={m} measureKey={virtualRange ? m.id : undefined} />
+          <MessageRow
+            key={m.id}
+            message={m}
+            measureKey={virtualRange ? m.id : undefined}
+            agentName={agentName}
+            agentAvatar={agentAvatar}
+          />
         ))}
 
         {virtualRange && (

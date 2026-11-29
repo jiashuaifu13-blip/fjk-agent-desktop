@@ -8,6 +8,7 @@ mod gateway_launch;
 mod gateway_repair;
 mod guard;
 mod housekeeping;
+mod identity;
 mod local_tts;
 mod onboarding;
 mod openclaw_auth;
@@ -114,6 +115,9 @@ pub fn run() {
             // 确保唱歌目录存在，用户才有地方放音频
             let _ = music::ensure_dir();
 
+            // 头像目录：用户把图片丢进去就能在设置里选
+            let _ = identity::avatar_dir();
+
             // 清理累积的备份（配置 .bak / 人格备份 / 会话备份目录），只留最近几个
             let _ = housekeeping::tidy();
 
@@ -169,6 +173,10 @@ pub fn run() {
             local_tts::voice_local_set_root,
             local_tts::voice_local_set_style,
             local_tts::voice_local_set_speed,
+            identity::identity_status,
+            identity::identity_save,
+            identity::identity_read_avatar,
+            identity::identity_open_dir,
             local_tts::voice_local_open_dir,
             openclaw_auth::openclaw_auth_list,
             openclaw_auth::openclaw_save_api_key,
