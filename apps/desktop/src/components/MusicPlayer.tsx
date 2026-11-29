@@ -7,6 +7,20 @@ interface Track {
   size: number
 }
 
+
+/** 通知桌宠播放/停止某个动作（由 usePetRuntime 的事件监听消费）。 */
+function requestPetAction(source: string, action: string | null): void {
+  try {
+    window.dispatchEvent(
+      new CustomEvent('fjk-pet-action', {
+        detail: action ? { source, action, active: true } : { source, active: false },
+      }),
+    )
+  } catch {
+    // 忽略
+  }
+}
+
 const MIME: Record<string, string> = {
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
@@ -83,10 +97,17 @@ export function MusicPlayer() {
         audio.src = url
         audio.volume = 0.8
 
+        // 用 onended 赋值而非 addEventListener，避免每次切歌重复绑定
+        audio.onended = () => {
+          setPlaying(false)
+          requestPetAction('music', null)
+        }
+
         await audio.play()
 
         setIndex(i)
         setPlaying(true)
+        requestPetAction('music', '悠闲哼歌')
       } catch (error) {
         setPlaying(false)
         setNote(`播放失败：${error instanceof Error ? error.message : String(error)}`)
@@ -121,6 +142,7 @@ export function MusicPlayer() {
     } else {
       audio.pause()
       setPlaying(false)
+      requestPetAction('music', null)
     }
   }
 
@@ -140,6 +162,7 @@ export function MusicPlayer() {
     releaseUrl()
     setPlaying(false)
     setIndex(-1)
+    requestPetAction('music', null)
   }
 
   const openDir = async () => {

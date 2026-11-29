@@ -40,6 +40,20 @@ import { loadPetCharacterOverride } from '../system/petCharacter'
 import { invoke } from '@tauri-apps/api/core'
 import { toGatewayIssue } from '../gateway/GatewayError'
 
+/** 只用到 stateMachine 的两个方法，避免引入 JS 类的完整类型。 */
+interface PetStateMachineLike {
+  playAction?: (
+    actionId: string,
+    options?: {
+      loop?: boolean
+      state?: string
+      returnState?: string
+      reason?: string
+    },
+  ) => Promise<unknown>
+  setState?: (state: string) => Promise<unknown>
+}
+
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
@@ -187,6 +201,8 @@ export interface PetRuntime {
   petEmotion: string
   createSession(): Promise<string>
   resetActiveSession(): Promise<string | null>
+  forcePetAction(actionId: string): Promise<boolean>
+  releasePetAction(): Promise<void>
   generateDiary(digest: string): Promise<string | null>
   deleteSession(
     sessionKey: string,
@@ -593,6 +609,13 @@ export function usePetRuntime(
     executionMode: null,
   })
 
+  const stateMachineRef =
+    useRef<PetStateMachineLike | null>(null)
+
+  // 谁在要求桌宠播特定动作（唱歌 / 语音），后进先出
+  const petForcersRef =
+    useRef<Array<{ source: string; action: string }>>([])
+
   const historySessionKeyRef =
     useRef<string | null>(null)
 
@@ -900,6 +923,9 @@ export function usePetRuntime(
           animator,
           actionSelector,
         })
+
+      stateMachineRef.current =
+        stateMachine as unknown as PetStateMachineLike
 
       const petMemory = new PetMemoryStore({
         character,
@@ -2305,6 +2331,83 @@ export function usePetRuntime(
    * 清空当前对话：在**同一个会话内**执行 /reset（清历史、保留会话本身），
    * 不新建会话；主会话永不被删除，其余残留会话会被清理，保证会话数不增长。
    */
+  /**
+   * 让桌宠播放指定动作（唱歌 / 说话用）。返回是否成功。
+   */
+  const forcePetAction = async (
+    actionId: string,
+  ): Promise<boolean> => {
+    const machine = stateMachineRef.current
+
+    if (!machine?.playAction) {
+      return false
+    }
+
+    try {
+      await machine.playAction(actionId, {
+        loop: true,
+        state: PetStates.SPECIAL,
+        returnState: PetStates.IDLE,
+        reason: 'fjk-media',
+      })
+
+      return true
+    } catch (error) {
+      appendRuntimeLog('warn', 'pet', 'Force action failed', String(error))
+      return false
+    }
+  }
+
+  /**
+   * 释放强制动作，回到正常状态机。
+   */
+  const releasePetAction = async (): Promise<void> => {
+    const machine = stateMachineRef.current
+
+    if (!machine?.setState) {
+      return
+    }
+
+    try {
+      await machine.setState(PetStates.IDLE)
+    } catch {
+      // 忽略
+    }
+  }
+
+  // 唱歌 / 语音组件通过 CustomEvent 请求桌宠动作（后进先出）
+  useEffect(() => {
+    const onForce = (event: Event) => {
+      const detail = (event as CustomEvent<{ source?: string; action?: string; active?: boolean }>).detail
+
+      if (!detail || !detail.source) {
+        return
+      }
+
+      const rest = petForcersRef.current.filter((item) => item.source !== detail.source)
+
+      if (detail.active && detail.action) {
+        rest.push({ source: detail.source, action: detail.action })
+      }
+
+      petForcersRef.current = rest
+
+      const top = rest[rest.length - 1]
+
+      if (top) {
+        void forcePetAction(top.action)
+      } else {
+        void releasePetAction()
+      }
+    }
+
+    window.addEventListener('fjk-pet-action', onForce)
+
+    return () => {
+      window.removeEventListener('fjk-pet-action', onForce)
+    }
+  }, [])
+
   const resetActiveSession = async (): Promise<string | null> => {
     const gateway = gatewayClientRef.current
     const adapter = gatewayChatAdapterRef.current
@@ -3183,6 +3286,8 @@ export function usePetRuntime(
     sessionList,
     createSession,
     resetActiveSession,
+    forcePetAction,
+    releasePetAction,
     generateDiary,
     deleteSession,
     switchSession,

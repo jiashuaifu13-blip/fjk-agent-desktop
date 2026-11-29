@@ -1,6 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 
+
+/** 通知桌宠播放/停止某个动作（由 usePetRuntime 的事件监听消费）。 */
+function requestPetAction(source: string, action: string | null): void {
+  try {
+    window.dispatchEvent(
+      new CustomEvent('fjk-pet-action', {
+        detail: action ? { source, action, active: true } : { source, active: false },
+      }),
+    )
+  } catch {
+    // 忽略
+  }
+}
+
 type Phase = 'idle' | 'loading' | 'playing'
 
 function hasTauri(): boolean {
@@ -58,6 +72,7 @@ export function VoiceBar({ text }: { text: string }) {
       audioRef.current.currentTime = 0
       await audioRef.current.play().catch(() => undefined)
       setPhase('playing')
+      requestPetAction('voice', '碎碎念-对屏碎碎念')
       return
     }
 
@@ -90,11 +105,15 @@ export function VoiceBar({ text }: { text: string }) {
         }
       })
 
-      audio.addEventListener('ended', () => setPhase('idle'))
+      audio.addEventListener('ended', () => {
+        setPhase('idle')
+        requestPetAction('voice', null)
+      })
       audio.addEventListener('pause', () => setPhase((current) => (current === 'playing' ? 'idle' : current)))
 
       await audio.play()
       setPhase('playing')
+      requestPetAction('voice', '碎碎念-对屏碎碎念')
     } catch (err) {
       setPhase('idle')
       setError(err instanceof Error ? err.message : String(err))
@@ -105,6 +124,7 @@ export function VoiceBar({ text }: { text: string }) {
     audioRef.current?.pause()
     if (audioRef.current) audioRef.current.currentTime = 0
     setPhase('idle')
+    requestPetAction('voice', null)
   }
 
   if (!enabled) return null
