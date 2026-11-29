@@ -197,6 +197,11 @@ export function VoiceBar({ text }: { text: string }) {
   )
 }
 
+interface StyleInfo {
+  id: string
+  name: string
+}
+
 interface LocalTtsStatus {
   configured: boolean
   ready: boolean
@@ -205,6 +210,9 @@ interface LocalTtsStatus {
   python: string
   api: string
   port: number
+  style: string
+  style_name: string
+  styles: StyleInfo[]
   missing: string[]
   detail: string
 }
@@ -292,6 +300,22 @@ export function VoiceCard() {
     }
   }
 
+  const pickStyle = async (id: string) => {
+    if (!hasTauri() || busy || id === status?.style) return
+
+    setBusy(true)
+
+    try {
+      const next = (await invoke('voice_local_set_style', { style: id })) as LocalTtsStatus
+      setStatus(next)
+      setNote('音色已切换：' + next.style_name)
+    } catch (error) {
+      setNote('切换失败：' + (error instanceof Error ? error.message : String(error)))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="connection-state-row">
       <span className="connection-state-key">语音朗读</span>
@@ -334,6 +358,22 @@ export function VoiceCard() {
             <div className="fjk-persona-hint">
               {status ? status.detail : '正在检测引擎…'}
             </div>
+
+            {status && status.styles.length > 0 && (
+              <div className="fjk-voice-engine">
+                {status.styles.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`fjk-voice-engine-btn${status.style === item.id ? ' is-active' : ''}`}
+                    disabled={busy}
+                    onClick={() => void pickStyle(item.id)}
+                  >
+                    {item.name}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {status && !status.ready && status.missing.length > 0 && (
               <div className="fjk-persona-note">缺少：{status.missing.join('；')}</div>
@@ -385,7 +425,7 @@ export function VoiceCard() {
             </div>
 
             <div className="fjk-persona-hint">
-              版权提示：大肥鱼音色模型为 CC BY-NC 4.0（署名 尹紫鹭幻想社 / Bilibili），仅限个人非商业使用，不得随软件分发。
+              版权提示：大肥鱼 ssr / 人是猫音色素材来自 B站 UP 主 星落落_oi（发布方声明已获训练授权），仅供个人自用，不得随软件分发或商用。
             </div>
           </>
         )}

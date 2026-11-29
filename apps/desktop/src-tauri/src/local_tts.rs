@@ -26,6 +26,10 @@ use serde::{Deserialize, Serialize};
 const PORT: u16 = 9880;
 const DEFAULT_ROOT: &str = "D:\\fjk-voice";
 const DEFAULT_MODEL: &str = "da_fei_yu";
+/// 默认音色：大肥鱼 ssr / 人是猫 分支的「温柔」声线。
+const DEFAULT_STYLE: &str = "gentle";
+/// 旧布局（`ref/dafeiyu_ref.wav`）当作一个叫 legacy 的音色。
+const LEGACY_STYLE: &str = "legacy";
 const START_TIMEOUT: Duration = Duration::from_secs(180);
 const SPEAK_TIMEOUT_SECS: u64 = 150;
 const IDLE_TIMEOUT_SECS: u64 = 15 * 60;
@@ -80,6 +84,9 @@ pub struct LocalTtsConfig {
     pub root: String,
     #[serde(default = "default_model")]
     pub model: String,
+    /// 当前音色（对应 `styles/<id>/` 目录）。默认温柔声线。
+    #[serde(default = "default_style")]
+    pub style: String,
 }
 
 fn default_root() -> String {
@@ -90,13 +97,96 @@ fn default_model() -> String {
     DEFAULT_MODEL.to_string()
 }
 
+fn default_style() -> String {
+    DEFAULT_STYLE.to_string()
+}
+
 impl Default for LocalTtsConfig {
     fn default() -> Self {
         Self {
             root: default_root(),
             model: default_model(),
+            style: default_style(),
         }
     }
+}
+
+/// 一个音色 = 一段参考音频 + 与它逐字对应的参考文本。
+/// GPT-SoVITS 零样本克隆靠这两样东西定音色，权重不用换。
+struct Style {
+    id: String,
+    name: String,
+    ref_audio: PathBuf,
+    prompt: PathBuf,
+}
+
+fn read_style_name(dir: &Path, id: &str) -> String {
+    fs::read_to_string(dir.join("name.txt"))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// 扫描 `models/<model>/styles/` 下所有音色目录。
+///
+/// 目录里放 ref.wav + prompt.txt（可选 name.txt 起显示名）就会出现在设置页，
+/// 用户自己丢一份参考音频进去不用改代码。
+fn list_styles(paths: &Paths) -> Vec<Style> {
+    let mut styles: Vec<Style> = Vec::new();
+
+    if let Ok(entries) = fs::read_dir(&paths.styles_dir) {
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+
+        dirs.sort();
+
+        for dir in dirs {
+            let Some(id) = dir.file_name().map(|name| name.to_string_lossy().to_string()) else {
+                continue;
+            };
+
+            let ref_audio = dir.join("ref.wav");
+            let prompt = dir.join("prompt.txt");
+
+            if !ref_audio.exists() || !prompt.exists() {
+                continue;
+            }
+
+            let name = read_style_name(&dir, &id);
+
+            styles.push(Style {
+                id,
+                name,
+                ref_audio,
+                prompt,
+            });
+        }
+    }
+
+    // 兼容旧布局：styles/ 为空时用 ref/ 下那套原声
+    if styles.is_empty() && paths.legacy_ref.exists() {
+        styles.push(Style {
+            id: LEGACY_STYLE.to_string(),
+            name: "原声参考（旧）".to_string(),
+            ref_audio: paths.legacy_ref.clone(),
+            prompt: paths.legacy_prompt.clone(),
+        });
+    }
+
+    styles
+}
+
+fn find_style(paths: &Paths, id: &str) -> Option<Style> {
+    list_styles(paths).into_iter().find(|style| style.id == id)
+}
+
+/// 实际生效的音色：配置里的那个，不存在就退到第一个可用的。
+fn active_style(paths: &Paths, config: &LocalTtsConfig) -> Option<Style> {
+    find_style(paths, &config.style).or_else(|| list_styles(paths).into_iter().next())
 }
 
 fn load_config() -> LocalTtsConfig {
@@ -124,8 +214,9 @@ struct Paths {
     yaml: PathBuf,
     weights_gpt: PathBuf,
     weights_sovits: PathBuf,
-    ref_audio: PathBuf,
-    prompt: PathBuf,
+    styles_dir: PathBuf,
+    legacy_ref: PathBuf,
+    legacy_prompt: PathBuf,
 }
 
 impl Paths {
@@ -139,25 +230,31 @@ impl Paths {
             yaml: root.join("config").join("fjk_tts.yaml"),
             weights_gpt: model.join("weights").join("da_fei_yu-e12.ckpt"),
             weights_sovits: model.join("weights").join("da_fei_yu_e15_s300.pth"),
-            ref_audio: model.join("ref").join("dafeiyu_ref.wav"),
-            prompt: model.join("ref").join("prompt.txt"),
+            styles_dir: model.join("styles"),
+            legacy_ref: model.join("ref").join("dafeiyu_ref.wav"),
+            legacy_prompt: model.join("ref").join("prompt.txt"),
             root,
         }
     }
 
     fn missing(&self) -> Vec<String> {
-        [
+        let mut missing: Vec<String> = [
             (&self.python, "Python 虚拟环境"),
             (&self.api, "GPT-SoVITS api_v2.py"),
             (&self.yaml, "推理配置"),
             (&self.weights_gpt, "GPT(s1) 权重"),
             (&self.weights_sovits, "SoVITS 权重"),
-            (&self.ref_audio, "参考音频"),
         ]
         .iter()
         .filter(|(path, _)| !path.exists())
         .map(|(path, label)| format!("{label}：{}", path.display()))
-        .collect()
+        .collect();
+
+        if list_styles(self).is_empty() {
+            missing.push(format!("音色（参考音频）：{}", self.styles_dir.display()));
+        }
+
+        missing
     }
 }
 
@@ -313,6 +410,12 @@ fn tail_log(lines: usize) -> String {
 }
 
 #[derive(Serialize)]
+pub struct StyleInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Serialize)]
 pub struct LocalTtsStatus {
     pub configured: bool,
     pub ready: bool,
@@ -321,6 +424,9 @@ pub struct LocalTtsStatus {
     pub python: String,
     pub api: String,
     pub port: u16,
+    pub style: String,
+    pub style_name: String,
+    pub styles: Vec<StyleInfo>,
     pub missing: Vec<String>,
     pub detail: String,
 }
@@ -331,10 +437,15 @@ fn status_of(config: &LocalTtsConfig) -> LocalTtsStatus {
     let running = port_open();
     let ready = missing.is_empty();
 
+    let styles = list_styles(&paths);
+    let active = active_style(&paths, config);
+    let style_id = active.as_ref().map(|style| style.id.clone()).unwrap_or_default();
+    let style_name = active.as_ref().map(|style| style.name.clone()).unwrap_or_default();
+
     let detail = if !ready {
         "引擎不完整（缺文件）".to_string()
     } else if running {
-        "运行中（本地 GPT-SoVITS · 大肥鱼音色）".to_string()
+        format!("运行中（本地 GPT-SoVITS · {style_name}）")
     } else {
         "已就绪，首次朗读时自动启动（约 20–60 秒）".to_string()
     };
@@ -347,6 +458,15 @@ fn status_of(config: &LocalTtsConfig) -> LocalTtsStatus {
         python: paths.python.display().to_string(),
         api: paths.api.display().to_string(),
         port: PORT,
+        style: style_id,
+        style_name,
+        styles: styles
+            .into_iter()
+            .map(|style| StyleInfo {
+                id: style.id,
+                name: style.name,
+            })
+            .collect(),
         missing,
         detail,
     }
@@ -355,6 +475,27 @@ fn status_of(config: &LocalTtsConfig) -> LocalTtsStatus {
 #[tauri::command(async)]
 pub fn voice_local_status() -> LocalTtsStatus {
     status_of(&load_config())
+}
+
+#[tauri::command(async)]
+pub fn voice_local_set_style(style: String) -> Result<LocalTtsStatus, String> {
+    let id = style.trim().to_string();
+
+    if id.is_empty() {
+        return Err("音色为空".to_string());
+    }
+
+    let mut config = load_config();
+    let paths = Paths::resolve(&config);
+
+    if find_style(&paths, &id).is_none() {
+        return Err(format!("没有这个音色：{id}"));
+    }
+
+    config.style = id;
+    save_config(&config)?;
+
+    Ok(status_of(&config))
 }
 
 #[tauri::command(async)]
@@ -597,10 +738,14 @@ pub fn synth(text: &str) -> Result<Vec<u8>, String> {
     let config = load_config();
     let paths = Paths::resolve(&config);
 
+    let style = active_style(&paths, &config)
+        .ok_or_else(|| format!("没有可用音色（{} 里缺少 ref.wav + prompt.txt）", paths.styles_dir.display()))?;
+
     ensure_running(&config)?;
 
     let dir = cache_dir()?;
-    let key = hash_text(&cleaned);
+    // 缓存键带上音色：换声线后不会串音
+    let key = hash_text(&format!("{}::{}", style.id, cleaned));
     let cached = dir.join(format!("{key}.wav"));
 
     if let Ok(meta) = fs::metadata(&cached) {
@@ -611,7 +756,7 @@ pub fn synth(text: &str) -> Result<Vec<u8>, String> {
         }
     }
 
-    let prompt = fs::read_to_string(&paths.prompt)
+    let prompt = fs::read_to_string(&style.prompt)
         .map_err(|error| format!("读取提示文本失败：{error}"))?
         .trim()
         .to_string();
@@ -619,7 +764,7 @@ pub fn synth(text: &str) -> Result<Vec<u8>, String> {
     let body = serde_json::json!({
         "text": cleaned,
         "text_lang": "zh",
-        "ref_audio_path": paths.ref_audio.display().to_string(),
+        "ref_audio_path": style.ref_audio.display().to_string(),
         "prompt_text": prompt,
         "prompt_lang": "zh",
         "top_k": 15,
@@ -693,6 +838,15 @@ mod tests {
         let config = LocalTtsConfig::default();
         assert_eq!(config.root, DEFAULT_ROOT);
         assert_eq!(config.model, DEFAULT_MODEL);
+        assert_eq!(config.style, "gentle");
+    }
+
+    #[test]
+    fn older_config_without_style_defaults_to_gentle() {
+        let config: LocalTtsConfig =
+            serde_json::from_str(r#"{"root":"E:\\voice","model":"demo"}"#).unwrap();
+
+        assert_eq!(config.style, "gentle");
     }
 
     #[test]
@@ -700,6 +854,7 @@ mod tests {
         let config = LocalTtsConfig {
             root: "E:\\voice".to_string(),
             model: "demo".to_string(),
+            style: "cute".to_string(),
         };
 
         let text = serde_json::to_string(&config).unwrap();
@@ -707,6 +862,7 @@ mod tests {
 
         assert_eq!(back.root, "E:\\voice");
         assert_eq!(back.model, "demo");
+        assert_eq!(back.style, "cute");
     }
 
     #[test]
@@ -714,12 +870,20 @@ mod tests {
         let config = LocalTtsConfig {
             root: "Z:\\definitely-not-here".to_string(),
             model: "none".to_string(),
+            style: "gentle".to_string(),
         };
 
         let paths = Paths::resolve(&config);
         let missing = paths.missing();
 
+        // 5 个引擎文件 + 1 条「没有可用音色」
         assert_eq!(missing.len(), 6);
+        assert!(missing.last().unwrap().contains("音色"));
+    }
+
+    #[test]
+    fn hash_differs_per_style() {
+        assert_ne!(hash_text("gentle::你好"), hash_text("cute::你好"));
     }
 
     /// 真机联调：需要本机装好引擎（默认 D:\fjk-voice）。默认忽略，手动执行：

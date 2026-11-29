@@ -155,8 +155,20 @@ $nltk = Join-Path $Root 'GPT-SoVITS\runtime\nltk_data'
 Get-File "$($mirror.Hf)/datasets/SpicyqSama007/nltk_data/resolve/main/corpora/cmudict.zip" (Join-Path $nltk 'corpora\cmudict.zip') 895792
 Get-File "$($mirror.GhProxy)/nltk/nltk_data/gh-pages/packages/taggers/averaged_perceptron_tagger_eng.zip" (Join-Path $nltk 'taggers\averaged_perceptron_tagger_eng.zip') 1539169
 
-Write-Step '推理配置'
 $model = Join-Path $Root 'models\da_fei_yu'
+
+Write-Step '音色目录（styles/<id>/ref.wav + prompt.txt）'
+$styles = Join-Path $model 'styles'
+$legacy = Join-Path $styles 'legacy'
+New-Item -ItemType Directory -Force -Path $legacy | Out-Null
+if ((Test-Path (Join-Path $model 'ref\dafeiyu_ref.wav')) -and -not (Test-Path (Join-Path $legacy 'ref.wav'))) {
+    Copy-Item (Join-Path $model 'ref\dafeiyu_ref.wav') (Join-Path $legacy 'ref.wav')
+    Copy-Item (Join-Path $model 'ref\prompt.txt') (Join-Path $legacy 'prompt.txt')
+    Set-Content -Path (Join-Path $legacy 'name.txt') -Value '原声参考' -Encoding UTF8 -NoNewline
+}
+Write-Host "   放新音色：在 $styles\<id> 里放 ref.wav（3-10 秒）+ prompt.txt（逐字一致的文本），FJK 设置页会出现该音色"
+
+Write-Step '推理配置'
 $configDir = Join-Path $Root 'config'
 New-Item -ItemType Directory -Force -Path $configDir | Out-Null
 $yaml = @"
