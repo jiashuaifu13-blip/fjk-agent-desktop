@@ -1,5 +1,9 @@
 # P0：用 SSH 反向隧道先验证链路（30 分钟，0 安装）
 
+> **2026-12-02 执行结果：已打通。** 端到端实测（公网 `wss://fjksp.cn/remote` → Nginx → 隧道 → 本机 Gateway）：
+> `connect` **257 ms**、`sessions.list` **172 ms**、`status` **232 ms**、`models.list` **169 ms**。
+> 实施中遇到的两个坑已记在文末「实施记录」。
+
 目标：证明「手机 → fjksp.cn → 电脑 Gateway」这条链路能通、延迟可接受，
 且**不影响现有博客**、可随时完整回滚。
 
@@ -108,3 +112,44 @@ node tools/remote-probe.mjs --url wss://fjksp.cn/remote --origin https://fjksp.c
 - 不要把 18790 绑到 `0.0.0.0`（`GatewayPorts yes`）；当前默认只绑 127.0.0.1。
 - token 不要写进 URL 或日志；`tools/remote-probe.mjs` 只打印长度不打印内容。
 - 验证完记得回滚，别把临时通道长期留着。
+
+## 实施记录（2026-12-02）
+
+### 实际用了 18791，不是 18790
+
+第一次 `ssh -R 18790` 建好并验证通过后，隧道因网络切换断开，但**服务器上 `sshd` 仍占着 18790**
+（`netstat` 能看到 `127.0.0.1:18790 LISTEN`，实际已无客户端），再开隧道就报
+`remote port forwarding failed for listen port 18790`。
+
+处理：把 Nginx 上游改成 **18791**（`sed` 一行 + `nginx -t` + `reload`），隧道也改用 18791。
+
+> 教训：`ssh -R` 断线后端口可能残留，换端口比重启 sshd 更省事；P1 的常驻中继要做端口探测与自动换端口。
+
+### 出口 IP 变了，带 `from=` 的部署密钥会失效
+
+部署密钥最初加了 `from="221.193.0.16"`。当天宽带出口变成 `221.195.29.100`，密钥立刻被拒
+（服务端连 `Server accepts key` 都不再返回）。已把 `from=` 去掉，保留
+`no-pty,no-agent-forwarding,no-x11-forwarding`。
+
+> 教训：家宽 IP 会漂，用 `from=` 锁 IP 会把自己锁在门外；要限制就限制命令，不要限制 IP。
+
+### 服务器上的实际改动
+
+| 对象 | 改动 | 还原 |
+|---|---|---|
+| `/etc/nginx/nginx.conf` | 在 `server_name fjksp.cn` 的 443 块内插入 `location /remote` → `127.0.0.1:18791` | 备份 `/etc/nginx/nginx.conf.bak-fjk-remote-<时间戳>` / `.bak-portfix-<时间戳>` |
+| `~/.ssh/authorized_keys` | 追加 `fjk-deploy` 公钥（无 `from=`，含 `no-pty` 等） | 删掉含 `fjk-deploy` 的那一行 |
+| 本机 | `D:\pet-desp\.tmp\deploy_key`（gitignored） | 删除该文件并在服务器删对应行 |
+
+### 复现命令
+
+```powershell
+# 1. 建隧道（保持窗口）
+ssh -N -R 18791:127.0.0.1:18789 -i D:\pet-desp\.tmp\deploy_key `
+    -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes `
+    -o ServerAliveInterval=20 -o ExitOnForwardFailure=yes fjkadmin@fjksp.cn
+
+# 2. 验证
+node tools/remote-probe.mjs --url wss://fjksp.cn/remote
+```
+
