@@ -1,4 +1,4 @@
-﻿# FJK Agent 项目开发总纲
+# FJK Agent 项目开发总纲
 
 > 项目根目录：D:\pet-desp
 > 项目代号：FJK Agent
@@ -836,50 +836,47 @@ AI 不得自行进行重大架构迁移。
 
 # 13. 当前开发优先级
 
-当前开发顺序：
+**2026-12-02 更新**。原「调查 → 跑通 → 产品化」的顺序已全部走完，现在的顺序是：
 
-OpenClaw 调查
+桌宠动作包扩充（34 → 101，含主动互动）
 ↓
-OpenClaw 本地运行
+语音体验补完（长文本清洗 / 流式 / 多音字表）
 ↓
-Gateway
+唱歌（SVS / RVC，用户已决定暂缓）
 ↓
-Agent 基本调用
-↓
-FJK Desktop
-↓
-AgentState
-↓
-Desktop Terminal
-↓
-Deepseek-pet Integration
-↓
-Blog
+Blog Adapter
 ↓
 Local Project / Git / GitHub
 ↓
-Productization
+产品化收尾（MSI / 代码签名 / 自动更新）
 ↓
-100+ Pet Actions
+跨机器验收（干净机器端到端）
 
 ---
 
 # 14. 当前项目状态
 
-当前正式阶段：
+**2026-12-02**：
 
-Phase 0
+- Phase 0 / 1 完成，Phase 2 基本完成，Phase 3（桌宠整合）大部分完成，Phase 6（产品化）可用。
+- 已落地：Gateway 真实对话、审批链路与审批保护、长期记忆与日记、人格卡（导入/导出/驱动桌宠）、
+  语音链路（Edge TTS / 本地 GPT-SoVITS / 多音色 / 语速 / 自动朗读 / 纯语音回复）、
+  称呼与头像自定义、首启环境向导与一键修复、受控桌面操作 `fjkctl`。
+- 未做：唱歌（SVS/RVC）、Blog、本地项目/Git/GitHub、MSI/签名/自动更新、干净机器验收。
+- 当前产物：`fjk-desktop.exe` 43.11 MiB、NSIS 安装包 37.26 MiB（未签名）；
+  本地音色引擎在 `D:\fjk-voice`（13.9 GB，非随包分发）。
+
+现阶段应当：
+
+- 保持「文档与代码同提交」——2026-12-02 这次是因为连续 38 个提交没同步才补记的，不要再发生。
+- 新功能先做到「可实测」，再把结论写进 `CHANGELOG.md` 与 `PROJECT_STATUS.md`。
+- 涉及分发的功能先确认授权边界（大肥鱼音色为自用、不可随包分发）。
 
 现阶段不要：
 
-- 大量制作桌宠动作
-- 大量开发博客
-- 大量设计 UI
-- 大量重构 OpenClaw
-
-当前首先完成：
-
-OpenClaw 调查和完整 Agent 链路验证。
+- 在没有写词/曲谱链路时承诺「真唱」。
+- 在文档里写未实测的结论（本次修正了「20.24 MB」「向导待实施」两处过时事实）。
+- 大规模重构已稳定的 Gateway / AgentState / 审批链路。
 
 ---
 

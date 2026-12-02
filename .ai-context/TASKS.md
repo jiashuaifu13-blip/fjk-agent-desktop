@@ -8,15 +8,11 @@
   - ✅ B 启动连接失败自动拉起：`usePetRuntime` 的 boot 路径改为 `connectWithAutoStart()`（失败 → ensure → 再握手一次）
   - ✅ C 连接面板新增「启动 / 重试 Gateway」按钮 + 结果提示
   - ✅ V2 冷启动修复：ensure 立即返回 + 前端 180s 轮询（3s/次）+ 优先跑 `gateway.cmd` 快路径 + PID 反查；见 STATE `ROUND_GATEWAY-AUTOSTART-V2`
+  - ✅ D `gateway_repair.rs`（15 KB）：一键修复 + 三级兜底启动（`gateway start` → `gateway install` → detached `node dist/index.js gateway --port 18789`），覆盖「服务未安装」，`chcp 65001` 兜底；提交 `eb74cbf` / `3e0a6ca` / `72845fc`
   - ⏳ 待做：重连路径（运行中断线）也走 ensure；托管进程停止/清理；错误分类进 UI；计划书 §14 测试矩阵
 
-- **Windows 首启安装向导（规划完成，待实施）**
-  - 决策（2026-11-24）：Gateway 由应用自动拉起；Node 缺失引导下载；目标用户＝普通用户。
-  - Phase 1 环境自检 + 向导骨架（env_check / FirstRunWizard / setup.json 标记）
-  - Phase 2 一键安装 OpenClaw（npm i -g，流式输出，失败分类，国内源重试）
-  - Phase 3 Gateway 自动拉起（spawn detached + PID 防重 + 不主动杀）
-  - Phase 4 硬化（全中文、webviewInstallMode、重新运行向导入口）
-  - 风险：普通用户装 Node 摩擦大；npm 权限/网络；杀软拦截。
+- **Windows 首启安装向导（2026-11-25 已实施，2026-12-02 归档到 DONE）**
+  - 见下方 DONE「首启环境向导」。原计划的 Phase 1–4 已全部落地。
 
 - **UI 设计优化（已完成 v0.2，等待装包验收）**：先由审查输出「问题清单 + 阶段计划」，用户确认后按条目实施；
   范围：App.css 视觉一致性、DesktopTerminal.tsx 内联样式与组件拆分、面板层级与状态反馈、
@@ -86,6 +82,11 @@
 
 ## TODO
 
+- **唱歌（SVS / RVC）—— 用户 2026-11-29 决定暂不做**。现状只有「播放本地音频 + 桌宠哼歌动作」；
+  GPT-SoVITS 只能说话，真唱需要 SVS（SoulX-Singer / DiffSinger）或 RVC 换声，属新增引擎。
+  若要动，建议先走「念白式 C1」（TTS 按音符时长拼接 + 调音高），2–3 天可跑通。
+- **文档同步机制**：本次（2026-12-02）是事后补记，没有机制保证后续同步。
+  可考虑在阶段完成定义里加一条「同一提交内更新 CHANGELOG + TASKS」。
 - Settings 更多项（工具开关/执行模式展示）。
 - **（可选）快速失败场景的确定性复现。**
   订阅先于发送的修复已落地、普通对话正常；但"run 秒失败"场景无法稳定构造
@@ -98,6 +99,52 @@
 None.
 
 ## DONE
+
+### 首启环境向导 / 一键修复（2026-11-25，实测通过）
+
+原计划 Phase 1–4 全部落地，不再是「待实施」状态。
+
+- 环境自检 + 向导骨架：`env_check.rs`、`onboarding.rs`、`SetupWizard.tsx`、`setup.json` 标记；提交 `5d68926`。
+- 一键安装 OpenClaw：`openclaw_install.rs`（流式输出、失败分类、国内源重试）。
+- 一键修复网关：`gateway_repair.rs` 三级兜底（`gateway start` → `gateway install` → detached `node dist/index.js`），覆盖「服务未安装」；提交 `eb74cbf` / `3e0a6ca` / `72845fc`。
+- 密钥与模型：新机器保存密钥自动建 provider 条目（`da2e99f`）、模型可保存且 CLI 统一走 node（`c4f91f5`）。
+- 硬化：全中文、`webviewInstallMode = embedBootstrapper`、设置页可重新运行向导。
+- 剩余风险：普通用户装 Node 摩擦大；npm 权限/网络；杀软拦截（安装包未签名）。
+
+### 语音链路 P1–P4（2026-11-27 ~ 11-29）
+
+- P1 唱歌播放器（`music.rs` + MusicPlayer）、P2 语音条（Edge TTS）、P1.5 动作联动、P3 本地音色（GPT-SoVITS）、多音色、语速、自动朗读、纯语音回复。
+- 提交：`4ece1f5` `b2da7b4` `54127f2` `a7ae019` `460c104` `f64c531` `b20a357` `b7065d7` `e295845` `55aea7b`。
+- 实测：冷启动 15–23 s、RTF 0.25–0.63、语速 11.80→9.88 s、494 字长诗 10 段 110.9 s（覆盖校验逐字一致）。
+- **待用户点确认**：自动朗读开关、纯语音回复开关、「全文 N 段」按钮的界面行为（代码、类型、构建均已验证，窗口点击未验）。
+
+### 人格卡体系（2026-11-26）
+
+- 出厂人格包 + 一键导入、V2/V3 卡（JSON / PNG 内嵌）、纯文本导入与社区卡识别、导出 V2 JSON + 可分享 PNG、外部人格卡驱动桌宠。
+- 代码：`persona.rs` / `persona_card.rs`（26.5 KB）/ `persona_export.rs`；提交 `fdd84dc` `8ea0747` `b5358d9` `9823b42` `01d10cb` `81dbfdd`。
+- 测试：`cargo test` 中 persona 相关 9 个单测通过。
+
+### 长期记忆（2026-11-26 ~ 11-27）
+
+- 写入脚本随包（`fjk-mem.ps1` → `bin`）、AGENTS 记忆规范注入、人格化每日日记（≤50 字 + 当天心情）、P0 性能（网关堆 1024 MB / MCP 空闲驱逐 / 消息上限 80）、升级自愈与备份清理。
+- 代码：`memory.rs`、`housekeeping.rs`；提交 `b80c331` `1255c58` `a84d144` `4564889` `9a98837`。
+- 实测：网关主 JS 堆 235 MB、20 个 worker 合计 948 MB、空闲 RSS 40–88 MB。
+
+### 审批保护一键启用（2026-11-26）
+
+- `guard.rs` + `resources/guard-pack/policy.baseline.json`：merge-only 基线（allow / deny / protected），`tools.exec.mode = ask`，不分发个人路径与授权；提交 `81dbfdd`。
+- 与既有审批链路（P1-031~034、P1-040~046）并存，不改变单次审批行为。
+
+### 称呼与头像自定义（2026-11-29）
+
+- `identity.rs`（9 KB）：名字（≤24 字，留空回落 Agent）+ 头像目录扫描点选（`%APPDATA%\com.fjk.agent\avatar`，7 种格式，≤8 MB），`identity_read_avatar` 双重校验防路径穿越。
+- 提交 `6648fd0`；测试 4 单测 + 1 真机联调（临时 APPDATA 往返）。
+- **待用户点确认**：设置页改名与选头像的界面路径。
+
+### 桌面控制 fjkctl（2026-11-24）
+
+- `src/bin/fjkctl.rs`：截图/裁剪/放大/叠网格、窗口枚举、点击（`click-verify` 像素自校验）、输入、组合键（含媒体键）、`launch` / `focus` / `wait`；`kill` 永久拒绝。
+- 随包释放到 `%APPDATA%\com.fjk.agent\bin`；提交 `71f9ca9` `7f050b8`。
 
 ### P1-013
 自动重连（已实测通过）。
@@ -180,7 +227,7 @@ Release 构建与运行回归通过。
 - 前端 production 产物 `apps/desktop/dist/` 已生成：12 个文件，约 11.6 MB。
 - release exe：
   `apps/desktop/src-tauri/target/release/fjk-desktop.exe`
-- exe 大小：**20.24 MB**。
+- exe 大小：**20.24 MB**（本次回归时；2026-11-29 最新为 43.11 MiB，见 CHANGELOG 补记）。
 - 发布形态直接运行验证：
   1. 窗口正常打开，无白屏、无崩溃；
   2. 成功连接本地 Gateway，徽标为 `Gateway`，`agent: idle`；

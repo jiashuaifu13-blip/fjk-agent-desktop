@@ -2,9 +2,13 @@
 
 ## 当前阶段
 
-Phase 0（项目调查与基础验证）— **已全部完成（P0-001~023）**，进入 Phase 1。
+Phase 0 / Phase 1 完成，Phase 2 基本完成，Phase 3（桌宠整合）已大幅推进，Phase 6（产品化）起步并已产出可安装包。**语音链路、人格卡、长期记忆、审批保护、称呼头像均已落地**（详见下方「2026-12-02 现状补记」）。
 
 > 注：本文件曾误记为「Phase 3 完成」。经核对真实源码并完成 Phase 0 收尾后，现状如下。
+>
+> 注（2026-12-02）：本文件此前停留在 2026-11-24 的状态，之后 38 个提交（语音 P1–P3、人格卡、
+> 长期记忆、审批保护、称呼头像、亮色主题与 UI 性能等）未同步。本次已补记到「2026-12-02 现状补记」，
+> 并把阶段号、构建体积等过时数字改正。
 
 ## 真实状态概述
 
@@ -16,7 +20,7 @@ Phase 0（项目调查与基础验证）— **已全部完成（P0-001~023）**�
 - **Terminal 已接入真实 Gateway**：WS 连接位于 Rust 侧（`src-tauri/src/gateway.rs`），握手不带 `Origin` 头，避免 OpenClaw 对「浏览器来源 + 共享 token」清空 operator scopes；桌面端真实对话往返成功。
 - **AgentState 已改为事件驱动**：`gateway://event` / `gateway://state` → `AgentStateReducer` → `AgentToPetState` → `PetStateMachine`；`ChatController` 不再直接持有或写入 `PetStateMachine`。
 - Gateway 错误已映射为未授权 / 未配对 / 来源拒绝 / 离线 / 超时 / 配置等状态并在 UI 呈现。
-- **release 发布形态已完成回归**：`npm run tauri build` 成功，生成 `apps/desktop/src-tauri/target/release/fjk-desktop.exe`（20.24 MB）；直接运行 release exe 已验证窗口启动、Gateway 连接、真实流式对话和正常退出。
+- **release 发布形态已完成回归**：`npm run tauri build` 成功，生成 `apps/desktop/src-tauri/target/release/fjk-desktop.exe`（**43.11 MiB**，2026-11-29 构建；首次回归时为 20.24 MB）；直接运行 release exe 已验证窗口启动、Gateway 连接、真实流式对话和正常退出。
 - NSIS 安装包已生成并完成安装/运行/卸载回归（详见下文「Release 安装包回归（NSIS）」）；MSI、代码签名、自动更新仍未做。
 - **Approval 链路已完成**：订阅 `sessions.messages.subscribe(includeApprovals)` + 审批卡片 + `exec.approval.resolve`；allow（命令真实执行）与 deny（user-denied、命令未执行）均已实测。
 - **Connection State / Log Viewer / Settings 只读概览均已完成并界面实测**：连接状态与最近错误、最近 200 条运行事件（可展开/清空）、模型/工具数量/当前 Session/总数（缺失显示「未提供」）。
@@ -32,11 +36,44 @@ Phase 0（项目调查与基础验证）— **已全部完成（P0-001~023）**�
 | Phase 0 | OpenClaw 调查与基础验证 | ✅ **完成** | P0-001~023 全部完成；技术选型报告 GO（OpenClaw 作为 Agent Core） |
 | Phase 1 | FJK Desktop 基础框架（Tauri 2 + React + TS + Rust） | ✅ **主体完成** | Rust Gateway 通道、权限探测、错误映射、事件驱动 AgentState、Connection State / Log Viewer / Settings、release 与 NSIS 回归均已完成 |
 | Phase 2 | Agent Desktop Terminal | ✅ **基本完成** | 真实对话/流式/断线、Approval、Connection State、Log Viewer、Settings（只读 + 工具 Profile/工具开关/执行模式 + 模型回滚）、Session 列表/切换/新建/删除/切换加载历史、UI 布局、自动重连均已验证 |
-| Phase 3 | Deepseek-pet 桌宠整合 | **部分（仅 3A + 部分 3D）** | 3A 审计已完成；AgentState→PetState Adapter 与 runtime 驱动已接通；3B/3C/3E 未完成 |
+| Phase 3 | Deepseek-pet 桌宠整合 | 🟢 **大部分完成** | 3A 审计、AgentState→PetState 驱动、人格卡驱动（关键词→情绪权重）、语音/唱歌动作联动（P1.5）、消息内嵌语音条均已落地；3B/3C/3E 剩余为动作包扩充与主动互动 |
 | Phase 4 | Blog Adapter | **未开始** | 无对应代码 |
 | Phase 5 | Local Project / Git / GitHub | **未开始** | 无对应产品功能代码 |
-| Phase 6 | 产品化 | 🟡 **起步** | NSIS 安装器已生成并完成安装/运行/卸载验证；MSI、签名、升级未做 |
-| Phase 7 | 桌宠动作扩展 | **未开始** | actions.json 已规划动作，实际资源仍少 |
+| Phase 6 | 产品化 | 🟢 **可用** | NSIS 安装包 37.26 MiB 完成安装/运行/卸载回归；首启环境向导、一键修复网关、密钥/模型一键配置、称呼头像自定义已落地；MSI、代码签名、自动更新未做 |
+| Phase 7 | 桌宠动作扩展 | 🟡 **部分** | 34 个动作可用；唱歌/说话/音乐播放已联动；101 动作扩充与主动互动未做 |
+
+## 2026-12-02 现状补记（11-24 之后完成的功能）
+
+> 来源：`git log 8c637e2..6648fd0`（38 个提交、120 文件、+15160/−119）。逐条明细见
+> `CHANGELOG.md` 的「2026-12-02 — 补记」条目。
+
+### 已完成并实测
+
+| 能力 | 代码 | 验证程度 |
+|---|---|---|
+| 语音条（Edge TTS 朗读回复） | `src-tauri/src/voice.rs`、`resources/voice_tts.cjs`、`src/components/VoiceBar.tsx` | ✅ 实测合成 2.3 s / 24 KB；超时与 ESM 两处缺陷已修 |
+| 本地音色引擎（GPT-SoVITS v2） | `src-tauri/src/local_tts.rs`（28.5 KB） | ✅ 冷启动 15–23 s；RTF 0.25–0.63；退出/空闲回收与孤儿进程清理实测 |
+| 多音色（温柔/可爱/原声） | `models/<model>/styles/<id>/` 约定 | ✅ 温柔长句中位 f0 238.6 Hz vs 参考 237.2 Hz |
+| 语速三档（1.00/1.12/1.25） | `LocalTtsConfig.speed` | ✅ 47 字：11.80 s → 9.88 s → 9.10 s |
+| 自动朗读（生成结束触发） | `src/voice/player.ts` + `useAutoRead` | ⚠️ 代码与构建已验证，**UI 行为待用户确认** |
+| 纯语音回复（完整朗读、不丢字） | `src/voice/document.ts` + `player.ts` | ✅ 494 字《长恨歌》10 段 110.9 s，覆盖校验逐字一致；**UI 按钮待用户确认** |
+| 唱歌播放器（本地音乐 + 动作联动） | `src-tauri/src/music.rs`、`MusicPlayer.tsx` | ✅ 播放/目录/联动实测 |
+| 人格卡（V2/V3 / 纯文本 / 导出） | `persona.rs`、`persona_card.rs`（26.5 KB）、`persona_export.rs` | ✅ 导入/导出/出厂包实测（7+2 单测） |
+| 长期记忆（写入脚本 + AGENTS 规范 + 日记） | `memory.rs`、`fjk-mem.ps1` | ✅ 初始化/归档/日记实测 |
+| 审批保护（一键启用基线策略） | `guard.rs`、`policy.baseline.json` | ✅ 写入与回退实测 |
+| 称呼与头像自定义 | `identity.rs`、`IdentityCard.tsx` | ✅ 真机联调（临时 APPDATA 往返）；**界面点选待用户确认** |
+| 首启环境向导 / 一键修复网关 | `env_check.rs`、`onboarding.rs`、`gateway_repair.rs`（15 KB）、`SetupWizard.tsx`、`ConnectionRepair.tsx` | ✅ 三级兜底启动与「服务未安装」场景实测 |
+| 桌面控制 `fjkctl` | `src/bin/fjkctl.rs`（1066 行） | ✅ 截图/点击/输入/窗口枚举实测 |
+| 内存治理 P0 | `gateway_launch.rs`、`housekeeping.rs` | ✅ 实测：网关主堆 235 MB、worker 合计 948 MB、空闲 RSS 40–88 MB |
+
+### 明确未做
+
+- **唱歌（SVS / RVC）**：用户 2026-11-29 决定暂不做。现状只有「播放本地音频 + 桌宠哼歌动作」，
+  没有歌声合成能力（GPT-SoVITS 只能说话）。
+- 语音的流式合成（`media_type` 仍是 wav、`streaming_mode = false`），首字延迟依赖分段 + 预取。
+- 朗读文本清洗仍是最小集（去 `[[mood]]`、代码块）；表格/列表/链接会被念成符号。
+- MSI 安装包、代码签名、自动更新。
+- 文档自发维护（本次是补记，没有机制保证后续同步）。
 
 ## Phase 0 子任务明细
 
@@ -126,7 +163,8 @@ Phase 0（项目调查与基础验证）— **已全部完成（P0-001~023）**�
 - 前端产物：`apps/desktop/dist/` 已生成，检查到 12 个文件、约 11.6 MB，包含 `index.html`、`assets` 与 `pets` 资源。
 - release exe：
   `apps/desktop/src-tauri/target/release/fjk-desktop.exe`
-- exe 大小：**20.24 MB**。
+- exe 大小：**20.24 MB**（2026-11-24 首次回归时的值；2026-11-29 最新构建为 **43.11 MiB**，
+  增长来自本地音色引擎接入、人格卡、长期记忆、语音播放器与桌面控制等模块）。
 - 构建时间：**13:20:32**（本次本机构建）。
 - 发布形态运行验证：
   1. 直接运行 release exe，窗口正常打开，无白屏、无崩溃。
