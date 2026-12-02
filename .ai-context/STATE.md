@@ -382,3 +382,31 @@ ROUND_GATEWAY-AUTOSTART-V2（2026-11-24 晚，冷启动误判失败修复）:
   - 前端 `connectWithAutoStart` 改为轮询：每 3s probe，最多 180s，成功即握手；UI 显示「正在启动 OpenClaw Gateway… 已等待 N 秒」。
 - 验证：cargo check 0 / tsc 0 / vite build PASS / NSIS 重新打包成功（35.18 MiB）。
 - 待实测：重启电脑后打开应用是否 12–25s 内自动连上（VERIFY）。
+
+ROUND_REMOTE-M1-DONE（2026-12-02 深夜，手机远程：M1 常驻中继上线）:
+- 目标：手机（Android）远程操控家中电脑的 FJK / OpenClaw。v1 只做文本，不做语音；桌宠只做基础呈现。
+- 已完成 M1（常驻中继），代码 `remote/`（Go，零第三方依赖），文档 `docs/remote/M1-relay.md`。
+- 架构：Android → wss://fjksp.cn/remote/client → Nginx(443) → VPS 中继 127.0.0.1:18791 →（PC 出站）
+  → PC Agent → 本机 Gateway 127.0.0.1:18789。中继只做消息级透传，不解析 OpenClaw 协议。
+- 关键设计：每个手机会话新开一条到 Gateway 的连接。共用连接时 Gateway 只在建连发一次
+  connect.challenge，后连上的客户端永远等不到挑战。
+- 实测（公网）：connect 392–404 ms；sessions.list 199–201 ms；status 271–277 ms；models.list 226–235 ms；
+  连续两次会话均通过（验证状态正确释放）。
+- 修复的四个问题：①共用连接导致 challenge 丢失；②会话端点拼错（缺 /session）；
+  ③busy 布尔不复位 → 第一次会话后所有连接 101+0 字节即被关闭，改 active 计数器；
+  ④P0 遗留的 ssh -R 占着 18791 → 中继 bind 失败反复重启。
+- 服务器：`/opt/fjk-remote` + `fjk-remote.service`（User=fjkremote、Restart=always、MemoryLimit=128M）。
+  无 swap——根分区 XFS，CentOS 7 的 3.10 内核不支持 XFS swapfile。
+- PC 侧：`%APPDATA%\com.fjk.agent\bin\fjk-remote-agent.exe` + `remote-agent.json`，
+  自启用 HKCU Run 键（Register-ScheduledTask 需管理员，被拒）。
+- P0（临时 ssh 隧道）已完成使命，仅作应急参考：docs/remote/P0-tunnel-runbook.md。
+- 安全：部署密钥 `D:\pet-desp\.tmp\deploy_key`（gitignored，无口令，服务器侧 no-pty 限制）；
+  sudo 密码文件不再保留，需要时重新写 `D:\pet-desp\.tmp\sudo.txt`。
+- 文档同步：CHANGELOG / PROJECT_STATUS / TASKS / MODULE_MAP / GUIDE §13-14 已在 `d33f5a6` 补齐
+  （11-24 → 11-29 的 38 个提交）。远程相关新增 `docs/remote/{README,P0-tunnel-runbook,M1-relay}.md`。
+- 下一步 M2（Android 客户端，未开工）：位置定为 `apps/android/`（与 apps/desktop 平级），
+  单模块 Gradle + Kotlin + Compose；工具链全部装 D 盘（`D:\Android\{jdk17,Sdk,gradle-home,gradle}`），
+  一次性下载约 3–4 GB（或先 1.2 GB 最小集），**待用户确认后开始**。
+- 工具链现状（已核实）：只有 JDK 25（`D:\JDK`，AGP 不支持，需另装 JDK 17）；无 Android SDK
+  （ANDROID_HOME 为空）；无 Gradle；C 盘剩 14.7 GB / D 盘剩 206.7 GB。
+- 待确认：①`apps/android/` 位置；②3–4 GB 下载许可。
