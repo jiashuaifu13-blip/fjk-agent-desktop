@@ -73,6 +73,10 @@ function parseArgs(argv) {
       case '--dump':
         out.dump = true
         break
+      case '--bench':
+        out.bench = Number(next())
+        i += 1
+        break
       case '--help':
       case '-h':
         console.log(fs.readFileSync(new URL(import.meta.url), 'utf8').split('*/')[0])
@@ -417,6 +421,21 @@ async function main() {
   console.log(`授予的 scopes：${granted ? JSON.stringify(granted) : '（hello 里没给，需要调 RPC 才知道）'}`)
 
   const rpcs = args.rpc.length > 0 ? args.rpc : ['sessions.list', 'status', 'models.list']
+
+  // 延迟基准：同一 RPC 连打 N 次，输出 p50/p90/p99，用于区分"网关自身"与"经中继"的开销
+  if (args.bench > 0) {
+    const method = rpcs[0]
+    const samples = []
+    for (let i = 0; i < args.bench; i += 1) {
+      const { elapsed } = await request(method, {})
+      samples.push(elapsed)
+    }
+    samples.sort((a, b) => a - b)
+    const pct = (p) => samples[Math.min(samples.length - 1, Math.max(0, Math.ceil((p / 100) * samples.length) - 1))]
+    console.log(`bench ${method} n=${samples.length} p50=${pct(50).toFixed(0)} p90=${pct(90).toFixed(0)} p99=${pct(99).toFixed(0)} max=${samples[samples.length - 1].toFixed(0)} ms`)
+    socket.end()
+    return
+  }
 
   console.log('')
   console.log('--- 基础 RPC ---')
