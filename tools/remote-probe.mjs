@@ -66,6 +66,13 @@ function parseArgs(argv) {
         out.rpc.push(next())
         i += 1
         break
+      case '--scopes':
+        out.scopes = next().split(',').map((s) => s.trim()).filter(Boolean)
+        i += 1
+        break
+      case '--dump':
+        out.dump = true
+        break
       case '--help':
       case '-h':
         console.log(fs.readFileSync(new URL(import.meta.url), 'utf8').split('*/')[0])
@@ -390,7 +397,7 @@ async function main() {
       },
       auth: { token },
       role: 'operator',
-      scopes: SCOPES,
+      scopes: args.scopes ?? SCOPES,
     })
 
     hello = response.result
@@ -416,7 +423,8 @@ async function main() {
 
   for (const method of rpcs) {
     try {
-      const { elapsed } = await request(method, {})
+      const { elapsed, result } = await request(method, {})
+      if (args.dump) console.log(`--- ${method} result ---\n${JSON.stringify(result, null, 2).slice(0, 8000)}\n--- end ---`)
       console.log(`  ${method.padEnd(20)} ✓ ${elapsed.toFixed(0)} ms`)
     } catch (error) {
       const detail = error.detail ? JSON.stringify(error.detail).slice(0, 160) : error.message

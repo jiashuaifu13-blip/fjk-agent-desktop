@@ -63,3 +63,9 @@ shot*.png
 # 临时构建/分析目录
 .tmp/
 
+
+# Android (Gradle)
+local.properties
+.gradle/
+*.apk
+*.aab

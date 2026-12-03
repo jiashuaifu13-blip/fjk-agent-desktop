@@ -1,0 +1,133 @@
+package com.fjk.remote
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import com.fjk.remote.data.PairingClient
+import com.fjk.remote.data.TokenStore
+import com.fjk.remote.net.RemoteSession
+import com.fjk.remote.ui.ApprovalSheet
+import com.fjk.remote.ui.ChatScreen
+import com.fjk.remote.ui.ConnectScreen
+import com.fjk.remote.ui.SessionListScreen
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val store = TokenStore(applicationContext)
+        setContent {
+            MaterialTheme {
+                Surface(Modifier.fillMaxSize()) {
+                    RemoteApp(store)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteApp(tokens: TokenStore) {
+    val scope = rememberCoroutineScope()
+    val remote = remember(tokens) { RemoteSession(scope, tokens) }
+    val pairing = remember { PairingClient() }
+    DisposableEffect(remote) { onDispose { remote.disconnect() } }
+    val state by remote.state.collectAsState()
+    val remoteError by remote.error.collectAsState()
+    val sessions by remote.sessions.collectAsState()
+    val messages by remote.chat.collectAsState()
+    val approvals by remote.approvals.collectAsState()
+    var page by remember { mutableStateOf("connect") }
+    var currentKey by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var uiError by remember { mutableStateOf<String?>(null) }
+    var dismissedApproval by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(state) {
+        if (state == RemoteSession.State.READY && page == "connect") page = "sessions"
+        if (state == RemoteSession.State.DISCONNECTED) page = "connect"
+    }
+    val guarded: (suspend () -> Unit) -> Unit = { action ->
+        scope.launch {
+            busy = true
+            uiError = null
+            try { action() } catch (e: Exception) { uiError = e.message ?: "操作失败" }
+            finally { busy = false }
+        }
+    }
+    Box(Modifier.fillMaxSize()) {
+        when (page) {
+            "connect" -> ConnectScreen(
+                initialToken = remember { tokens.gatewayToken.orEmpty() },
+                hasPairing = tokens.deviceToken != null,
+                busy = busy,
+                status = when (state) {
+                    RemoteSession.State.DISCONNECTED -> "未连接"
+                    RemoteSession.State.CONNECTING -> "正在连接中继 / 重连中"
+                    RemoteSession.State.HANDSHAKING -> "等待 Gateway v4 握手"
+                    RemoteSession.State.READY -> "已连接"
+                },
+                error = uiError ?: remoteError,
+                onPair = { gateway, code ->
+                    guarded {
+                        val result = pairing.pair(code)
+                        tokens.gatewayToken = gateway
+                        tokens.deviceToken = result.deviceToken
+                        remote.connect()
+                    }
+                },
+                onConnect = { gateway ->
+                    tokens.gatewayToken = gateway
+                    remote.connect()
+                }
+            )
+            "sessions" -> SessionListScreen(
+                sessions = sessions,
+                onRefresh = { guarded { remote.refreshSessions() } },
+                onChoose = { key ->
+                    currentKey = key
+                    page = "chat"
+                    guarded { remote.openSession(key) }
+                },
+                onDisconnect = { remote.disconnect() },
+                error = uiError ?: remoteError
+            )
+            "chat" -> ChatScreen(
+                sessionKey = currentKey,
+                messages = messages,
+                busy = busy,
+                error = uiError ?: remoteError,
+                onBack = { page = "sessions" },
+                onSend = { text -> guarded { remote.sendChat(text) } },
+                onAbort = { guarded { remote.abortChat() } }
+            )
+        }
+        val visible = approvals.firstOrNull { it.id != dismissedApproval }
+        if (visible != null) {
+            ApprovalSheet(
+                approval = visible,
+                onDecision = { id, allow ->
+                    guarded {
+                        remote.resolveApproval(id, allow)
+                        dismissedApproval = null
+                    }
+                },
+                onDismiss = { dismissedApproval = visible.id }
+            )
+        }
+    }
+}

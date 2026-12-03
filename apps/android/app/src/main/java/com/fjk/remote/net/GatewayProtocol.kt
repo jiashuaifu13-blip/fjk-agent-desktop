@@ -1,0 +1,176 @@
+package com.fjk.remote.net
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+sealed interface GatewayFrame {
+    data class Response(val id: String, val ok: Boolean, val result: JSONObject?, val error: JSONObject?) : GatewayFrame
+    data class Event(val name: String, val payload: JSONObject) : GatewayFrame
+    data class Request(val id: String, val method: String, val params: JSONObject) : GatewayFrame
+}
+
+/** Correlates RPCs, negotiates v4 only after the one-time challenge, and rejects stale epochs. */
+class GatewayProtocol(
+    private val scope: CoroutineScope,
+    private val write: (String) -> Boolean,
+    private val token: () -> String,
+    private val onReady: () -> Unit,
+    private val onEvent: (GatewayFrame.Event) -> Unit,
+    private val onError: (String) -> Unit
+) {
+    private data class Pending(val epoch: Long, val deferred: CompletableDeferred<JSONObject>)
+    private val pending = ConcurrentHashMap<String, Pending>()
+    private val sequence = AtomicLong(0)
+    private val lock = Any()
+    private var epoch = 0L
+    private var challenged = false
+    private var ready = false
+    private var connectId: String? = null
+    private var challengeTimeout: Job? = null
+
+    fun transportOpen() {
+        synchronized(lock) {
+            resetLocked("transport replaced")
+            epoch++
+            val thisEpoch = epoch
+            challengeTimeout = scope.launch {
+                delay(15_000)
+                synchronized(lock) {
+                    if (epoch == thisEpoch && !challenged) onError("Gateway challenge timeout")
+                }
+            }
+        }
+    }
+
+    fun transportClosed(reason: String) {
+        synchronized(lock) {
+            resetLocked(reason)
+            epoch++
+        }
+    }
+
+    private fun resetLocked(reason: String) {
+        ready = false
+        challenged = false
+        connectId = null
+        challengeTimeout?.cancel()
+        challengeTimeout = null
+        pending.values.forEach { it.deferred.completeExceptionally(IOException(reason)) }
+        pending.clear()
+    }
+
+    fun receive(text: String) {
+        val frame = try { parseFrame(text) } catch (_: Exception) { return }
+        when (frame) {
+            is GatewayFrame.Event -> {
+                if (frame.name == "connect.challenge") {
+                    synchronized(lock) {
+                        if (challenged) return
+                        challenged = true
+                        challengeTimeout?.cancel()
+                        val gatewayToken = token()
+                        if (gatewayToken.isBlank()) {
+                            onError("Gateway token missing")
+                            return
+                        }
+                        val params = JSONObject()
+                            .put("minProtocol", 4).put("maxProtocol", 4)
+                            .put("caps", JSONArray().put("approvals").put("exec-approvals"))
+                            .put("client", JSONObject()
+                                .put("id", "gateway-client").put("displayName", "FJK Android")
+                                .put("version", "0.1.0").put("mode", "backend").put("platform", "android"))
+                            .put("auth", JSONObject().put("token", gatewayToken))
+                            .put("role", "operator")
+                            .put("scopes", JSONArray().put("operator.read")
+                                .put("operator.write").put("operator.approvals")
+                                // 会话列表/订阅需要 sessions 作用域，桌面端也是这四个 + admin
+                                .put("operator.sessions.read").put("operator.sessions.write"))
+                        val id = sequence.incrementAndGet().toString()
+                        connectId = id
+                        val pendingConnect = CompletableDeferred<JSONObject>()
+                        pending[id] = Pending(epoch, pendingConnect)
+                        scope.launch {
+                            try {
+                                withTimeout(15_000) { pendingConnect.await() }
+                                synchronized(lock) {
+                                    if (connectId == id && challenged) {
+                                        ready = true
+                                        onReady()
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                onError("Gateway connect failed: ${e.message ?: "unknown"}")
+                            } finally {
+                                pending.remove(id)
+                            }
+                        }
+                        if (!sendFrame(id, "connect", params)) {
+                            pending.remove(id)?.deferred?.completeExceptionally(IOException("Socket not open"))
+                        }
+                    }
+                } else if (synchronized(lock) { ready }) {
+                    onEvent(frame)
+                }
+            }
+            is GatewayFrame.Response -> {
+                val item = pending.remove(frame.id) ?: return
+                if (item.epoch != synchronized(lock) { epoch }) return
+                if (frame.ok) item.deferred.complete(frame.result ?: JSONObject())
+                else {
+                    val error = frame.error
+                    item.deferred.completeExceptionally(IOException(
+                        "${error?.optString("code", "RPC_ERROR") ?: "RPC_ERROR"}: " +
+                            (error?.optString("message", "RPC rejected") ?: "RPC rejected")
+                    ))
+                }
+            }
+            is GatewayFrame.Request -> Unit
+        }
+    }
+
+    suspend fun request(method: String, params: JSONObject = JSONObject(), timeoutMs: Long = 20_000): JSONObject {
+        val (id, item) = synchronized(lock) {
+            if (!ready) throw IOException("Gateway is not connected")
+            val id = sequence.incrementAndGet().toString()
+            val item = Pending(epoch, CompletableDeferred())
+            pending[id] = item
+            id to item
+        }
+        try {
+            if (!sendFrame(id, method, params)) throw IOException("Socket not open")
+            return withTimeout(timeoutMs) { item.deferred.await() }
+        } finally {
+            pending.remove(id)
+        }
+    }
+
+    private fun sendFrame(id: String, method: String, params: JSONObject): Boolean = write(
+        JSONObject().put("type", "req").put("id", id).put("method", method)
+            .put("params", params).toString()
+    )
+
+    private fun parseFrame(text: String): GatewayFrame {
+        val obj = JSONObject(text)
+        return when (obj.optString("type")) {
+            "res" -> GatewayFrame.Response(
+                obj.getString("id"), obj.optBoolean("ok"),
+                // 网关可能把结果放在 result，也可能放在 payload（桌面端 Rust/JS 两处都做了兼容）
+                obj.optJSONObject("result") ?: obj.optJSONObject("payload"),
+                obj.optJSONObject("error")
+            )
+            "event" -> GatewayFrame.Event(obj.getString("event"), obj.optJSONObject("payload") ?: JSONObject())
+            "req" -> GatewayFrame.Request(obj.getString("id"), obj.getString("method"), obj.optJSONObject("params") ?: JSONObject())
+            else -> throw IOException("Unknown gateway frame")
+        }
+    }
+}
