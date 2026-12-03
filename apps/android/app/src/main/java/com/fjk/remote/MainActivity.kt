@@ -24,6 +24,7 @@ import com.fjk.remote.ui.ApprovalSheet
 import com.fjk.remote.ui.ChatScreen
 import com.fjk.remote.ui.ConnectScreen
 import com.fjk.remote.ui.SessionListScreen
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -45,7 +46,7 @@ private fun RemoteApp(tokens: TokenStore) {
     val scope = rememberCoroutineScope()
     val remote = remember(tokens) { RemoteSession(scope, tokens) }
     val pairing = remember { PairingClient() }
-    DisposableEffect(remote) { onDispose { remote.disconnect() } }
+    DisposableEffect(remote) { onDispose { remote.shutdown() } }
     val state by remote.state.collectAsState()
     val remoteError by remote.error.collectAsState()
     val sessions by remote.sessions.collectAsState()
@@ -57,6 +58,9 @@ private fun RemoteApp(tokens: TokenStore) {
     var uiError by remember { mutableStateOf<String?>(null) }
     var dismissedApproval by remember { mutableStateOf<String?>(null) }
 
+    LaunchedEffect(remote) {
+        if (!tokens.deviceToken.isNullOrBlank() && !tokens.gatewayToken.isNullOrBlank()) remote.connect()
+    }
     LaunchedEffect(state) {
         if (state == RemoteSession.State.READY && page == "connect") page = "sessions"
         if (state == RemoteSession.State.DISCONNECTED) page = "connect"
@@ -65,7 +69,7 @@ private fun RemoteApp(tokens: TokenStore) {
         scope.launch {
             busy = true
             uiError = null
-            try { action() } catch (e: Exception) { uiError = e.message ?: "操作失败" }
+            try { action() } catch (e: CancellationException) { throw e } catch (e: Exception) { uiError = e.message ?: "操作失败" }
             finally { busy = false }
         }
     }
@@ -99,9 +103,11 @@ private fun RemoteApp(tokens: TokenStore) {
                 sessions = sessions,
                 onRefresh = { guarded { remote.refreshSessions() } },
                 onChoose = { key ->
-                    currentKey = key
-                    page = "chat"
-                    guarded { remote.openSession(key) }
+                    if (state == RemoteSession.State.READY) {
+                        currentKey = key
+                        page = "chat"
+                        guarded { remote.openSession(key) }
+                    } else uiError = "连接恢复中，请稍后操作"
                 },
                 onDisconnect = { remote.disconnect() },
                 error = uiError ?: remoteError
@@ -109,8 +115,8 @@ private fun RemoteApp(tokens: TokenStore) {
             "chat" -> ChatScreen(
                 sessionKey = currentKey,
                 messages = messages,
-                busy = busy,
-                error = uiError ?: remoteError,
+                busy = busy || state != RemoteSession.State.READY,
+                error = uiError ?: remoteError ?: if (state != RemoteSession.State.READY) "连接恢复中…" else null,
                 onBack = { page = "sessions" },
                 onSend = { text -> guarded { remote.sendChat(text) } },
                 onAbort = { guarded { remote.abortChat() } }

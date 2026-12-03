@@ -1,5 +1,6 @@
 package com.fjk.remote.net
 
+import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -14,12 +15,12 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.min
 import kotlin.random.Random
 
-/** WebSocket transport only; never attaches an Origin header. */
+/** One monotonically increasing attempt ID per socket, not per reconnect loop. */
 class WsClient(
     private val scope: CoroutineScope,
-    private val opened: () -> Unit,
-    private val received: (String) -> Unit,
-    private val lost: (String) -> Unit
+    private val opened: (Long) -> Unit,
+    private val received: (Long, String, Long) -> Unit,
+    private val lost: (Long, String, Boolean) -> Unit
 ) {
     private val client = OkHttpClient.Builder()
         .pingInterval(25, TimeUnit.SECONDS)
@@ -29,84 +30,129 @@ class WsClient(
     private val lock = Any()
     private var socket: WebSocket? = null
     private var endpoint: String? = null
-    private var reconnectJob: Job? = null
+    private var retry: Job? = null
+    private var watchdog: Job? = null
     private var generation = 0L
     private var stopped = true
+    private var open = false
+    private var ready = false
     private var failures = 0
 
-    fun connect(url: String) {
-        synchronized(lock) {
-            stopped = false
-            endpoint = url
-            failures = 0
-            generation++
-            reconnectJob?.cancel()
-            socket?.cancel()
-            socket = null
-            openLocked(generation)
-        }
+    fun connect(url: String) = synchronized(lock) {
+        stopLocked()
+        stopped = false
+        failures = 0
+        endpoint = url
+        openLocked()
     }
 
-    private fun openLocked(epoch: Long) {
+    private fun openLocked() {
         val url = endpoint ?: return
-        val request = Request.Builder().url(url).build()
-        socket = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (isActive(epoch)) opened.invoke() else webSocket.close(1000, "superseded")
+        val epoch = ++generation
+        open = false
+        ready = false
+        // Bound both HTTP upgrade and the full Gateway challenge/connect phase.
+        armWatchdog(epoch, 25_000, "中继连接超时")
+        socket = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) = synchronized(lock) {
+                if (!current(epoch)) { webSocket.cancel(); return@synchronized }
+                open = true
+                armWatchdog(epoch, 20_000, "Gateway 握手超时")
+                opened(epoch)
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (isActive(epoch)) received(text)
+                val at = SystemClock.elapsedRealtimeNanos()
+                synchronized(lock) { if (current(epoch) && open) received(epoch, text, at) }
             }
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                // Protocol is text-only; ignore binary frames.
-            }
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) = Unit
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
+                fail(epoch, "WebSocket closed ($code)", false)
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                disconnected(epoch, "WebSocket closed ($code): $reason")
+                fail(epoch, "WebSocket closed ($code)", false)
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                disconnected(epoch, "WebSocket unavailable: ${t.message ?: t.javaClass.simpleName}")
+                // Do not log Throwable.message: it may contain the token-bearing URL.
+                val status = response?.code
+                fail(epoch, when (status) {
+                    401, 403 -> "中继鉴权失败，请检查配对或凭证"
+                    409 -> "另一设备正在连接，等待释放"
+                    503 -> "PC Agent 暂时离线，正在重试"
+                    null -> "网络连接中断，正在重试"
+                    else -> "中继 HTTP $status，正在重试"
+                }, status == 401 || status == 403)
             }
         })
     }
 
-    private fun isActive(epoch: Long): Boolean = synchronized(lock) {
-        !stopped && epoch == generation
-    }
+    private fun current(epoch: Long) = !stopped && epoch == generation
 
-    private fun disconnected(epoch: Long, reason: String) {
-        synchronized(lock) {
-            if (stopped || epoch != generation) return
-            socket = null
-            lost(reason)
-            failures += 1
-            val waitMs = min(30_000L, 1000L shl min(failures - 1, 5)) + Random.nextLong(0, 400)
-            reconnectJob?.cancel()
-            reconnectJob = scope.launch {
-                delay(waitMs)
-                synchronized(lock) {
-                    if (!stopped && epoch == generation) openLocked(epoch)
-                }
-            }
+    private fun armWatchdog(epoch: Long, ms: Long, reason: String) {
+        watchdog?.cancel()
+        watchdog = scope.launch {
+            delay(ms)
+            synchronized(lock) { if (current(epoch) && !ready) failLocked(epoch, reason, false) }
         }
     }
 
-    fun send(text: String): Boolean = synchronized(lock) { !stopped && socket?.send(text) == true }
+    /** Gateway accepted connect; bound the subsequent subscription/history recovery. */
+    fun beginRestore(epoch: Long): Boolean = synchronized(lock) {
+        if (!current(epoch) || !open) return@synchronized false
+        armWatchdog(epoch, 70_000, "会话恢复超时")
+        true
+    }
 
-    fun close() {
-        synchronized(lock) {
-            stopped = true
-            generation++
-            reconnectJob?.cancel()
-            reconnectJob = null
-            socket?.close(1000, "client closed")
-            socket = null
-            endpoint = null
+    /** Only handshake plus session restoration resets the exponential backoff. */
+    fun markReady(epoch: Long): Boolean = synchronized(lock) {
+        if (!current(epoch) || !open) return@synchronized false
+        ready = true
+        failures = 0
+        watchdog?.cancel()
+        watchdog = null
+        true
+    }
+
+    fun fail(epoch: Long, reason: String, permanent: Boolean = false) = synchronized(lock) {
+        failLocked(epoch, reason, permanent)
+    }
+
+    private fun failLocked(epoch: Long, reason: String, permanent: Boolean) {
+        if (!current(epoch)) return
+        // Invalidate before cancel: duplicate onClosing/onFailure cannot schedule retries.
+        val fence = ++generation
+        open = false
+        ready = false
+        watchdog?.cancel(); watchdog = null
+        retry?.cancel(); retry = null
+        socket?.cancel(); socket = null
+        stopped = permanent
+        lost(epoch, reason, permanent)
+        if (permanent) return
+        val shift = min(failures, 5)
+        failures = min(failures + 1, 6)
+        val waitMs = min(30_000L, 1000L shl shift) + Random.nextLong(0, 400)
+        retry = scope.launch {
+            delay(waitMs)
+            synchronized(lock) { if (!stopped && generation == fence) openLocked() }
         }
     }
 
+    fun send(epoch: Long, text: String): Boolean = synchronized(lock) {
+        current(epoch) && open && socket?.send(text) == true
+    }
+
+    private fun stopLocked() {
+        stopped = true
+        generation++
+        ready = false; open = false
+        retry?.cancel(); retry = null
+        watchdog?.cancel(); watchdog = null
+        socket?.cancel(); socket = null
+        endpoint = null
+    }
+
+    fun close() = synchronized(lock) { stopLocked() }
     fun shutdown() {
         close()
         client.dispatcher.executorService.shutdown()

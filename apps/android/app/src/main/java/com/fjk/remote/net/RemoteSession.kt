@@ -1,7 +1,10 @@
 package com.fjk.remote.net
 
+import android.os.SystemClock
+import android.util.Log
 import com.fjk.remote.data.TokenStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -46,6 +49,20 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
     private var anonymousId = UUID.randomUUID().toString()
     private lateinit var protocol: GatewayProtocol
     private val socket: WsClient
+    private var attempt: Long? = null
+    private var receivedAtNs: Long = 0L
+    private val perf = ChatPerfTracker { sample ->
+        val json = JSONObject().put("event", "chat.perf").put("traceId", sample.traceId)
+            .put("outcome", sample.outcome)
+            .put("enqueueMs", sample.enqueueMs ?: JSONObject.NULL)
+            .put("ackMs", sample.ackMs ?: JSONObject.NULL)
+            .put("ttftMs", sample.ttftMs ?: JSONObject.NULL)
+            .put("uiFirstMs", sample.uiFirstMs ?: JSONObject.NULL)
+            .put("batchMs", sample.batchMs ?: JSONObject.NULL)
+            .put("totalMs", sample.totalMs ?: JSONObject.NULL)
+        Log.i("FJK_PERF", json.toString())
+    }
+    private fun nowNs() = SystemClock.elapsedRealtimeNanos()
 
     private val batcher = DeltaBatcher(
         schedule = { ms, action ->
@@ -58,39 +75,87 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
 
     init {
         socket = WsClient(scope,
-            opened = { postTransport {
+            opened = { id -> postTransport {
+                attempt = id
                 _state.value = State.HANDSHAKING
                 protocol.transportOpen()
             } },
-            received = { text -> postTransport { protocol.receive(text) } },
-            lost = { reason -> postTransport {
-                batcher.flush()
-                connectionEpoch++
-                historyEpoch++
-                clearRun()
-                protocol.transportClosed(reason)
-                _state.value = State.CONNECTING
-                _error.value = reason
+            received = { id, text, at -> postTransport {
+                if (attempt == id) {
+                    receivedAtNs = at
+                    observeResponse(text, at)
+                    protocol.receive(text)
+                }
+            } },
+            lost = { id, reason, permanent -> postTransport {
+                if (attempt == null || attempt == id) {
+                    batcher.flush()
+                    perf.endAll("disconnected", nowNs())
+                    attempt = null
+                    connectionEpoch++
+                    historyEpoch++
+                    clearRun()
+                    _approvals.value = emptyList()
+                    protocol.transportClosed(reason)
+                    _state.value = if (permanent) State.DISCONNECTED else State.CONNECTING
+                    _error.value = reason
+                }
             } }
         )
         protocol = GatewayProtocol(scope,
-            write = { socket.send(it) },
+            write = { text ->
+                val at = nowNs()
+                val accepted = attempt?.let { socket.send(it, text) } == true
+                if (accepted) observeWrite(text, at)
+                accepted
+            },
             token = { tokens.gatewayToken.orEmpty() },
-            onReady = {
-                _state.value = State.READY
+            onReady = ready@{
+                val id = attempt ?: return@ready
+                if (!socket.beginRestore(id)) return@ready
                 _error.value = null
                 val epoch = connectionEpoch
+                // Keep the cached list visible. Restore the chat before accepting new sends.
                 scope.launch(Dispatchers.Main) {
                     try {
-                        refreshSessions()
-                        if (epoch == connectionEpoch) currentKey?.let { subscribe(it) }
+                        currentKey?.let { loadSession(it, preserveCache = true) }
+                        if (epoch == connectionEpoch && attempt == id && socket.markReady(id)) _state.value = State.READY
+                    } catch (_: TimeoutCancellationException) {
+                        if (epoch == connectionEpoch && attempt == id) socket.fail(id, "会话恢复超时，正在重试")
                     } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { if (epoch == connectionEpoch) _error.value = e.message }
+                    catch (_: Exception) {
+                        if (epoch == connectionEpoch && attempt == id) socket.fail(id, "会话恢复失败，正在重试")
+                    }
+                }
+                scope.launch(Dispatchers.Main) {
+                    try { refreshSessions() }
+                    catch (_: TimeoutCancellationException) { if (epoch == connectionEpoch) _error.value = "会话列表刷新超时" }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { if (epoch == connectionEpoch) _error.value = "会话列表刷新失败" }
                 }
             },
             onEvent = ::handleEvent,
-            onError = { _error.value = it }
+            // Existing protocol callbacks can complete after a transport closes.
+            // The per-attempt watchdog owns retries; do not restart from an unscoped error.
+            onError = { if (_state.value == State.HANDSHAKING) _error.value = "Gateway 握手未完成，请检查凭证或稍后重试" }
         )
+    }
+
+    private fun observeWrite(text: String, at: Long) {
+        if (!text.contains("chat.send")) return
+        val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
+        if (obj.optString("method") != "chat.send") return
+        val id = obj.optJSONObject("params")?.optString("idempotencyKey").orEmpty()
+        val rpcId = obj.optString("id")
+        if (id.isNotBlank() && rpcId.isNotBlank()) perf.sent(id, rpcId, at)
+    }
+
+    private fun observeResponse(text: String, at: Long) {
+        if (!perf.hasRpc() || !text.contains("\"res\"")) return
+        val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
+        if (obj.optString("type") != "res") return
+        val result = obj.optJSONObject("result") ?: obj.optJSONObject("payload")
+        perf.ack(obj.optString("id"), result?.optString("runId"), obj.optBoolean("ok"), at)
     }
 
     // Always enqueue: WsClient can call lost while holding its own lock.
@@ -111,6 +176,12 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
             return
         }
         batcher.flush()
+        perf.endAll("transport_replaced", nowNs())
+        attempt = null
+        currentKey = null
+        _chat.value = emptyList()
+        _sessions.value = emptyList()
+        _approvals.value = emptyList()
         acceptingTransport = false
         transportTicket++
         connectionEpoch++
@@ -132,12 +203,20 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         connectionEpoch++
         historyEpoch++
         batcher.flush()
+        perf.endAll("client_disconnected", nowNs())
+        attempt = null
+        currentKey = null
+        _chat.value = emptyList()
+        _sessions.value = emptyList()
+        _error.value = null
         socket.close()
         protocol.transportClosed("client disconnected")
         _state.value = State.DISCONNECTED
         _approvals.value = emptyList()
         clearRun()
     }
+
+    fun shutdown() { disconnect(); socket.shutdown() }
 
     suspend fun refreshSessions() = withContext(Dispatchers.Main.immediate) {
         val epoch = connectionEpoch
@@ -155,15 +234,22 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
     }
 
     suspend fun openSession(key: String) = withContext(Dispatchers.Main.immediate) {
+        check(_state.value == State.READY) { "连接恢复中，请稍后操作" }
+        loadSession(key, preserveCache = false)
+    }
+
+    private suspend fun loadSession(key: String, preserveCache: Boolean) {
         batcher.flush()
+        if (!preserveCache && currentKey != key) perf.endAll("session_changed", nowNs())
         currentKey = key
         val expected = ++historyEpoch
-        _chat.value = emptyList()
+        if (!preserveCache) _chat.value = emptyList()
+        val baseline = _chat.value.associateBy { it.identity }
         clearRun()
         subscribe(key)
-        if (expected != historyEpoch || currentKey != key) return@withContext
+        if (expected != historyEpoch || currentKey != key) return
         val history = protocol.request("chat.history", JSONObject().put("sessionKey", key).put("limit", 100))
-        if (expected != historyEpoch || currentKey != key) return@withContext
+        if (expected != historyEpoch || currentKey != key) return
         val items = history.optJSONArray("messages") ?: JSONArray()
         val previous = buildList {
             for (i in 0 until items.length()) {
@@ -176,9 +262,12 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         }
         // Preserve deltas received while history was in flight. Prefer live rows for matching IDs.
         batcher.flush()
-        val live = _chat.value
+        // On reconnect, server history replaces the stale cached snapshot.
+        // Keep only live changes made during this fetch. IDs may differ between
+        // history and live events; the local assistant must verify this on-device.
+        val live = _chat.value.filter { !preserveCache || baseline[it.identity] != it }
         val liveIds = live.mapTo(hashSetOf()) { it.identity }
-        setChat(previous.filterNot { it.identity in liveIds } + live)
+        setChat((previous.filterNot { it.identity in liveIds } + live).distinctBy { it.identity })
     }
 
     private suspend fun subscribe(key: String) {
@@ -193,27 +282,46 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         }
     }
 
-    suspend fun sendChat(text: String) = withContext(Dispatchers.Main.immediate) {
-        val key = currentKey ?: error("请先选择会话")
-        require(text.isNotBlank()) { "消息不能为空" }
-        batcher.flush()
-        val epoch = historyEpoch
-        val revision = runRevision
-        setChat(_chat.value + ChatLine("user", text))
-        val result = protocol.request("chat.send", JSONObject().put("sessionKey", key)
-            .put("message", text).put("idempotencyKey", UUID.randomUUID().toString()), 30_000)
-        val run = result.optString("runId")
-        if (epoch == historyEpoch && revision == runRevision && run.isNotBlank()) activeRunId = run
+    suspend fun sendChat(text: String) {
+        val started = nowNs()
+        withContext(Dispatchers.Main.immediate) {
+            check(_state.value == State.READY) { "连接恢复中，请稍后发送" }
+            val key = currentKey ?: error("请先选择会话")
+            require(text.isNotBlank()) { "消息不能为空" }
+            batcher.flush()
+            val epoch = historyEpoch
+            val revision = runRevision
+            val traceId = UUID.randomUUID().toString()
+            perf.start(traceId, key, started)
+            scope.launch(Dispatchers.Main) {
+                delay(600_000)
+                perf.fail(traceId, "observation_timeout", nowNs())
+            }
+            setChat(_chat.value + ChatLine("user", text))
+            try {
+                val result = protocol.request("chat.send", JSONObject().put("sessionKey", key)
+                    .put("message", text).put("idempotencyKey", traceId), 30_000)
+                val run = result.optString("runId")
+                if (epoch == historyEpoch && revision == runRevision && run.isNotBlank()) activeRunId = run
+            } catch (e: Exception) {
+                perf.fail(traceId, "rpc_failed_or_unknown", nowNs())
+                // Never replay: the PC may already have executed this request.
+                throw e
+            }
+        }
     }
 
     suspend fun abortChat() = withContext(Dispatchers.Main.immediate) {
+        check(_state.value == State.READY) { "连接恢复中，请稍后操作" }
         val key = currentKey ?: return@withContext
         val epoch = historyEpoch
         val revision = runRevision
         batcher.flush()
         val params = JSONObject().put("sessionKey", key)
-        activeRunId?.let { params.put("runId", it) }
+        val abortRun = activeRunId
+        abortRun?.let { params.put("runId", it) }
         protocol.request("chat.abort", params)
+        if (abortRun != null) perf.terminal(abortRun, key, "abort_ack", nowNs())
         if (epoch == historyEpoch) {
             batcher.flush()
             if (revision == runRevision) clearRun()
@@ -260,6 +368,7 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
             val phase = data?.optString("phase").orEmpty()
             if (stream == "lifecycle" && phase in setOf("end", "error")) {
                 batcher.flush()
+                perf.terminal(run, key, if (phase == "end") "completed" else "error", receivedAtNs)
                 if (run.isBlank() || activeRunId == null || activeRunId == run) clearRun()
                 return
             }
@@ -271,6 +380,7 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
                 // A whitespace-only delta is real text; do not use ifBlank here.
                 val delta = data?.opt("delta") as? String
                     ?: data?.opt("text") as? String ?: ""
+                if (delta.isNotEmpty()) perf.firstText(run, key, receivedAtNs)
                 batcher.append(run.ifBlank { activeRunId ?: anonymousId }, delta)
             }
             return
@@ -290,7 +400,9 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
             val isDelta = state == "delta" && (content == null || content == JSONObject.NULL) &&
                 (messageText == null || messageText == JSONObject.NULL)
             if (isDelta) {
-                batcher.append(id, extractText(p.opt("delta")))
+                val delta = extractText(p.opt("delta"))
+                if (delta.isNotEmpty()) perf.firstText(run, key, receivedAtNs)
+                batcher.append(id, delta)
             } else {
                 val text = extractText(content).ifEmpty { extractText(messageText) }.ifEmpty { extractText(p.opt("delta")) }
                 if (text.isNotEmpty()) {
@@ -300,11 +412,13 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
                     if (index < 0) rows.add(ChatLine("assistant", text, id))
                     else rows[index] = rows[index].copy(text = text)
                     setChat(rows)
+                    perf.uiPublished(run, key, nowNs())
                 }
             }
         }
         if (terminal) {
             batcher.flush()
+            perf.terminal(run, key, when (state) { "final" -> "completed"; "aborted" -> "aborted"; else -> "error" }, receivedAtNs)
             if (run.isBlank() || activeRunId == null || activeRunId == run) clearRun()
         }
     }
@@ -317,6 +431,8 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
             else rows[index] = rows[index].copy(text = rows[index].text + delta)
         }
         setChat(rows)
+        val at = nowNs()
+        for (id in batch.keys) perf.uiPublished(id, currentKey, at)
     }
 
     private fun setChat(rows: List<ChatLine>) {
