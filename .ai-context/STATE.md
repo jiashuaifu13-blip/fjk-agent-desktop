@@ -434,3 +434,28 @@ ROUND_REMOTE-M2-STAGE1（2026-12-03，Android 客户端第一阶段打通）:
 - 下一步（用户已定：先做 P1 渲染合并）：手机端 delta 60 ms 合并窗口 + 列表上限裁剪；
   之后 P0 度量（桌面+手机 TTFT 埋点）→ P2 传输（预热/保活/首屏）→ P3 模型对比。
 - 提交：`7ad876d`（M2 第一阶段落地，含三处兼容修复说明）。
+
+ROUND_REMOTE-PERF（2026-12-03 晚，对话"慢"的根因定位与修复）:
+- 用户主诉：桌面端与手机端都能感到对话响应慢，有时十几秒。
+- 结论：**慢在网关的空闲卸载，不在中继、不在手机渲染、不在 MCP 本身**。
+  - 中继：直连 p50 43/p99 144 ms，经中继 p50 288/p99 778 ms，只影响首字；
+  - 同一句话对照：空闲 6 分 50 秒后 `bundle-tools` = 5108 ms；连发（间隔 2 秒）时 = 7 ms；
+  - 5 分钟不对话，MCP 会话被回收，下一条要重建工具包 → 付 5–17 秒。
+- 修复：`mcp.sessionIdleTtlMs` 300000 → 3600000（热重载生效，未重启网关）。
+  验证：同样空闲 7 分 20 秒后 `bundle-tools` = **9 ms**（降 500 倍）。
+- 稳态每轮仍约 4.6 秒：`preparation` 4552 ms =
+  `actor` 1490 + `session-runtime` 1708 + `system-prompt` 1595 + `skill-snapshot` 1051 + `bundle-tools` 9。
+  这几项属 OpenClaw 内部，只能从配置层（人格卡/记忆/技能体量）优化。
+- 读日志要点：一条消息通常产生两条 `slow chat send`（`stage=request` 受理 + `stage=startup` 执行），
+  用户感知 = 两者之和；只看一条会误判。
+- 冷启动：网关 `ready total=34269.9ms`，重启后 33–50 秒内连不上，两端都不会自动恢复。
+- 待修（已定位未修）：`remote/` 中继的 `active` 计数在会话异常结束后不回落，
+  导致之后所有新连接被当作"第二台设备"拒绝（手机表现为配对码失效/连不上）；
+  临时手段 `systemctl restart fjk-remote`，正解是新连接顶替旧连接 + 读写超时。
+- 限制：`includeApprovals` 需要「已配对设备」，operator 连接被拒；审批功能需接 device 配对。
+- 事故复盘（我造成，已恢复）：
+  ① 从受限沙箱重启网关 → 子进程 `spawn EPERM`；② 用 `Get-Content -Raw`+`Set-Content`
+  改 `openclaw.json` 把中文路径写成乱码 → 每条消息 EPERM。均已用备份恢复，
+  教训已写入 `docs/remote/perf-and-ops-notes.md` 第四节。
+- 新增文档：`docs/remote/perf-and-ops-notes.md`（结论速查、日志读法、运维铁律、待修项、优化优先级）。
+- 下一步候选（按性价比）：修中继 active 泄漏 → 精简 system-prompt → 减少技能 → 连接预热 → device 配对开审批。
