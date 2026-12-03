@@ -1,14 +1,4 @@
-// fjk-remote relay：部署在 VPS 上的透明中继。
-//
-// 职责很窄：
-//   1. PC 主动连上来（/remote/agent，长连接 + 心跳）
-//   2. 手机连上来（/remote/client，用一次性配对码换到的 deviceToken 鉴权）
-//   3. 手机连上时，让 PC 临时为它开一条到 Gateway 的新连接（/remote/agent/session）
-//      然后在这两条 WebSocket 之间原样转发消息
-//
-// 为什么是「每个手机会话一条网关连接」而不是共用一条：
-// Gateway 一建立连接就发 connect.challenge，共用连接时这条挑战早就被前一个会话消费掉了，
-// 后连上的手机永远等不到挑战。每会话新开连接最干净，代价只是多一次本地 WS 握手。
+// FJK relay: one authenticated mobile session, with same-device takeover.
 package main
 
 import (
@@ -39,490 +29,448 @@ type Config struct {
 	Secret    string `json:"secret"`
 	StateFile string `json:"stateFile"`
 }
-
 type Device struct {
 	Label    string `json:"label"`
 	IssuedAt int64  `json:"issuedAt"`
 }
-
 type State struct {
 	Devices map[string]Device `json:"devices"`
 }
 
 func loadConfig(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-
-	var cfg Config
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	c := &Config{}
+	if err = json.Unmarshal(b, c); err != nil {
 		return nil, err
 	}
-
-	if cfg.Listen == "" {
-		cfg.Listen = "127.0.0.1:18791"
-	}
-	if cfg.AgentKey == "" || cfg.Secret == "" {
+	if c.AgentKey == "" || c.Secret == "" {
 		return nil, errors.New("config needs agentKey and secret")
 	}
-	if cfg.StateFile == "" {
-		cfg.StateFile = filepath.Join(filepath.Dir(path), "state.json")
+	if c.Listen == "" {
+		c.Listen = "127.0.0.1:18791"
 	}
-
-	return &cfg, nil
+	if c.StateFile == "" {
+		c.StateFile = filepath.Join(filepath.Dir(path), "state.json")
+	}
+	return c, nil
 }
-
 func randomHex(n int) string {
-	buf := make([]byte, n)
-	if _, err := rand.Read(buf); err != nil {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
 		panic(err)
 	}
-	return hex.EncodeToString(buf)
+	return hex.EncodeToString(b)
 }
-
-// ---------- 配对码与设备令牌 ----------
 
 const pairWindow = 10 * time.Minute
-
-func pairCode(secret string, at time.Time) string {
-	window := at.Unix() / int64(pairWindow.Seconds())
-	mac := hmac.New(sha256.New, []byte(secret))
-	fmt.Fprintf(mac, "pair:%d", window)
-	sum := mac.Sum(nil)
-	value := int64(sum[0])<<16 | int64(sum[1])<<8 | int64(sum[2])
-	return fmt.Sprintf("%06d", value%1000000)
-}
-
-// issueToken 生成自描述设备令牌：deviceID.issuedAt.signature
-// 把签发时间写进令牌，校验时直接重算签名即可，不必枚举时间窗口。
-func issueToken(secret, deviceID string, issuedAt int64) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	fmt.Fprintf(mac, "token:%s:%d", deviceID, issuedAt)
-	signature := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	return fmt.Sprintf("%s.%d.%s", deviceID, issuedAt, signature)
-}
-
 const tokenTTL = 90 * 24 * time.Hour
 
+func digest(secret, message string) []byte {
+	m := hmac.New(sha256.New, []byte(secret))
+	_, _ = m.Write([]byte(message))
+	return m.Sum(nil)
+}
+func pairCode(secret string, at time.Time) string {
+	sum := digest(secret, fmt.Sprintf("pair:%d", at.Unix()/int64(pairWindow/time.Second)))
+	n := int(sum[0])*65536 + int(sum[1])*256 + int(sum[2])
+	return fmt.Sprintf("%06d", n%1000000)
+}
+func issueToken(secret, id string, issued int64) string {
+	sig := base64.RawURLEncoding.EncodeToString(digest(secret, fmt.Sprintf("token:%s:%d", id, issued)))
+	return fmt.Sprintf("%s.%d.%s", id, issued, sig)
+}
 func parseToken(secret, token string) (string, error) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
+	fields := strings.Split(token, ".")
+	if len(fields) != 3 || fields[0] == "" {
 		return "", errors.New("malformed token")
 	}
-
-	deviceID := parts[0]
-
-	issuedAt, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil {
-		return "", errors.New("malformed token")
+	issued, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || time.Since(time.Unix(issued, 0)) > tokenTTL {
+		return "", errors.New("invalid or expired token")
 	}
-
-	if time.Since(time.Unix(issuedAt, 0)) > tokenTTL {
-		return "", errors.New("token expired")
-	}
-
-	expected := issueToken(secret, deviceID, issuedAt)
-	if !hmac.Equal([]byte(expected), []byte(token)) {
+	if !hmac.Equal([]byte(token), []byte(issueToken(secret, fields[0], issued))) {
 		return "", errors.New("invalid token")
 	}
-
-	return deviceID, nil
+	return fields[0], nil
 }
-
 func loadState(path string) (*State, error) {
-	raw, err := os.ReadFile(path)
+	s := &State{Devices: map[string]Device{}}
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return s, nil
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return &State{Devices: map[string]Device{}}, nil
-		}
 		return nil, err
 	}
-
-	var state State
-	if err := json.Unmarshal(raw, &state); err != nil {
+	if err = json.Unmarshal(b, s); err != nil {
 		return nil, err
 	}
-	if state.Devices == nil {
-		state.Devices = map[string]Device{}
+	if s.Devices == nil {
+		s.Devices = map[string]Device{}
 	}
-
-	return &state, nil
+	return s, nil
 }
-
-func saveState(path string, state *State) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+func saveState(path string, s *State) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-
-	raw, err := json.MarshalIndent(state, "", "  ")
+	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-
-	return os.WriteFile(path, raw, 0o600)
+	return os.WriteFile(path, b, 0600)
 }
-
-// ---------- 中继核心 ----------
-
-type pending struct {
-	conn     *ws.Conn
-	attached chan struct{}
-}
-
-type hub struct {
-	mu sync.Mutex
-
-	control *ws.Conn            // PC 的控制连接（心跳 + 会话请求）
-	waiting map[string]*pending // 等 PC 建会话的手机连接，key 是 sid
-	active  int                 // 正在进行的会话数（不能用粘性 bool，否则第一次之后全被拒）
-}
-
-func newHub() *hub {
-	return &hub{waiting: map[string]*pending{}}
-}
-
-func (h *hub) setControl(conn *ws.Conn) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.control = conn
-}
-
-func (h *hub) clearControl(conn *ws.Conn) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.control == conn {
-		h.control = nil
-	}
-}
-
-func (h *hub) controlConn() *ws.Conn {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.control
-}
-
-func (h *hub) takeWaiting(sid string) *pending {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	item := h.waiting[sid]
-	delete(h.waiting, sid)
-	return item
-}
-
-func (h *hub) dropWaiting(sid string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	delete(h.waiting, sid)
-}
-
-// pump 把 src 的消息原样写到 dst，直到任意一侧出错。
-func pump(src, dst *ws.Conn) {
-	for {
-		opcode, payload, err := src.ReadMessage()
-		if err != nil {
-			return
-		}
-
-		if err := dst.WriteMessage(opcode, payload); err != nil {
-			return
-		}
-	}
-}
-
-type auth struct {
-	cfg *Config
-}
-
-func (a *auth) isAgent(request *http.Request) bool {
-	key := strings.TrimSpace(strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer "))
+func agentAuthorized(c *Config, r *http.Request) bool {
+	key := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 	if key == "" {
-		key = request.URL.Query().Get("key")
+		key = r.URL.Query().Get("key")
 	}
-	return hmac.Equal([]byte(key), []byte(a.cfg.AgentKey))
+	return hmac.Equal([]byte(key), []byte(c.AgentKey))
 }
 
-func (a *auth) device(request *http.Request) (string, bool) {
-	deviceID, err := parseToken(a.cfg.Secret, request.URL.Query().Get("token"))
-	return deviceID, err == nil
+const (
+	pingEvery     = 15 * time.Second
+	readIdle      = 45 * time.Second
+	writeTimeout  = 10 * time.Second
+	attachTimeout = 20 * time.Second
+)
+
+// All ownership and session fields are guarded by hub.mu. No independent
+// counter exists. Closing sockets is safe under this lock; no network writes
+// or waits are performed while holding it.
+type session struct {
+	id, device    string
+	client, agent *ws.Conn
+	ready, done   chan struct{}
+	ended         bool
+}
+type hub struct {
+	mu      sync.Mutex
+	control *ws.Conn
+	current *session
 }
 
-func serve(cfg *Config) error {
-	h := newHub()
-	gate := &auth{cfg: cfg}
-
+func newHub() *hub { return &hub{} }
+func (h *hub) endLocked(s *session, reason string) {
+	if s == nil || s.ended {
+		return
+	}
+	s.ended = true
+	if h.current == s {
+		h.current = nil
+	}
+	if s.client != nil {
+		_ = s.client.Close()
+	}
+	if s.agent != nil {
+		_ = s.agent.Close()
+	}
+	close(s.done)
+	log.Printf("session=%s closed reason=%s", s.id, reason)
+}
+func (h *hub) end(s *session, reason string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.endLocked(s, reason)
+}
+func (h *hub) replaceControl(c *ws.Conn) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.control != nil {
+		_ = h.control.Close()
+		h.endLocked(h.current, "control replaced")
+	}
+	h.control = c
+}
+func (h *hub) clearControl(c *ws.Conn) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.control == c {
+		h.control = nil
+		h.endLocked(h.current, "control lost")
+	}
+	_ = c.Close()
+}
+func (h *hub) reserve(device string, c *ws.Conn) (*session, *ws.Conn, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.control == nil || h.control.Closed() {
+		return nil, nil, errors.New("agent offline")
+	}
+	if h.current != nil {
+		if h.current.device != device {
+			return nil, nil, errors.New("another device is connected")
+		}
+		h.endLocked(h.current, "same device takeover")
+	}
+	s := &session{id: randomHex(8), device: device, client: c, ready: make(chan struct{}), done: make(chan struct{})}
+	h.current = s
+	log.Printf("session=%s waiting", s.id)
+	return s, h.control, nil
+}
+func (h *hub) waiting(id string) *session {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := h.current
+	if s == nil || s.id != id || s.agent != nil || s.ended {
+		return nil
+	}
+	return s
+}
+func (h *hub) attach(s *session, c *ws.Conn) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.current != s || s.ended || s.agent != nil {
+		return false
+	}
+	s.agent = c
+	close(s.ready)
+	log.Printf("session=%s active", s.id)
+	return true
+}
+func (h *hub) expireWaiting(s *session) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.current == s && s.agent == nil {
+		h.endLocked(s, "attach timeout")
+	}
+}
+func (h *hub) health() map[string]any {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	state := "idle"
+	if h.current != nil {
+		state = "waiting"
+		if h.current.agent != nil {
+			state = "active"
+		}
+	}
+	return map[string]any{"ok": true, "agentOnline": h.control != nil && !h.control.Closed(), "clientOnline": state == "active", "clientState": state}
+}
+func upgrade(w http.ResponseWriter, r *http.Request) (*ws.Conn, error) {
+	c, err := ws.Upgrade(w, r)
+	if err != nil {
+		return nil, err
+	}
+	if err = c.EnableRelayLiveness(readIdle, writeTimeout); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+func heartbeat(c *ws.Conn, done <-chan struct{}) {
+	t := time.NewTicker(pingEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-t.C:
+			if err := c.WriteMessage(ws.OpPing, nil); err != nil {
+				c.Close()
+				return
+			}
+		}
+	}
+}
+func pump(src, dst *ws.Conn) error {
+	for {
+		op, b, err := src.ReadMessage()
+		if err != nil {
+			return err
+		}
+		if err = dst.WriteMessage(op, b); err != nil {
+			return err
+		}
+	}
+}
+func newHandler(cfg *Config, h *hub) http.Handler {
 	mux := http.NewServeMux()
-
-	// PC 的控制连接：只用来接收「开一个会话」的指令
+	var stateMu sync.Mutex
 	mux.HandleFunc("/remote/agent", func(w http.ResponseWriter, r *http.Request) {
-		if !gate.isAgent(r) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if !agentAuthorized(cfg, r) {
+			http.Error(w, "unauthorized", 401)
 			return
 		}
-
-		conn, err := ws.Upgrade(w, r)
+		c, err := upgrade(w, r)
 		if err != nil {
 			return
 		}
-
-		log.Printf("agent control connected from %s", r.RemoteAddr)
-
-		if previous := h.controlConn(); previous != nil {
-			previous.Close()
-		}
-
-		h.setControl(conn)
-
-		defer func() {
-			h.clearControl(conn)
-			conn.Close()
-			log.Printf("agent control disconnected")
-		}()
-
+		h.replaceControl(c)
+		done := make(chan struct{})
+		defer close(done)
+		defer h.clearControl(c)
+		go heartbeat(c, done)
+		log.Print("agent control connected")
 		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
+			if _, _, err = c.ReadMessage(); err != nil {
+				log.Print("agent control read ended")
 				return
 			}
 		}
 	})
-
-	// PC 为某个手机会话新开的连接
-	mux.HandleFunc("/remote/agent/session", func(w http.ResponseWriter, r *http.Request) {
-		if !gate.isAgent(r) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-
-		sid := r.URL.Query().Get("sid")
-
-		item := h.takeWaiting(sid)
-		if item == nil {
-			http.Error(w, "unknown or expired session", http.StatusNotFound)
-			return
-		}
-
-		conn, err := ws.Upgrade(w, r)
-		if err != nil {
-			item.conn.Close()
-			return
-		}
-
-		// 通知等待中的手机 handler：会话已接管这条连接，你可以退场了
-		close(item.attached)
-
-		h.mu.Lock()
-		h.active++
-		h.mu.Unlock()
-
-		defer func() {
-			h.mu.Lock()
-			h.active--
-			h.mu.Unlock()
-		}()
-
-		client := item.conn
-
-		log.Printf("agent session %s attached", sid)
-
-		var once sync.Once
-		closeBoth := func() {
-			once.Do(func() {
-				conn.Close()
-				client.Close()
-			})
-		}
-
-		done := make(chan struct{}, 2)
-
-		go func() { pump(client, conn); closeBoth(); done <- struct{}{} }()
-		go func() { pump(conn, client); closeBoth(); done <- struct{}{} }()
-
-		<-done
-		<-done
-
-		log.Printf("agent session %s closed", sid)
-	})
-
-	// 手机连接
 	mux.HandleFunc("/remote/client", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := gate.device(r); !ok {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		device, err := parseToken(cfg.Secret, r.URL.Query().Get("token"))
+		if err != nil {
+			http.Error(w, "unauthorized", 401)
 			return
 		}
-
-		control := h.controlConn()
-		if control == nil {
-			http.Error(w, "agent offline", http.StatusServiceUnavailable)
+		// Early rejection is only an optimization; reserve rechecks under lock.
+		h.mu.Lock()
+		offline := h.control == nil || h.control.Closed()
+		busy := h.current != nil && h.current.device != device
+		h.mu.Unlock()
+		if offline {
+			http.Error(w, "agent offline", 503)
 			return
 		}
-
-		conn, err := ws.Upgrade(w, r)
+		if busy {
+			http.Error(w, "device busy", 409)
+			return
+		}
+		c, err := upgrade(w, r)
 		if err != nil {
 			return
 		}
-
-		sid := randomHex(8)
-		item := &pending{conn: conn, attached: make(chan struct{})}
-
-		h.mu.Lock()
-		if h.active > 0 || len(h.waiting) > 0 {
-			h.mu.Unlock()
-			conn.Close()
+		s, control, err := h.reserve(device, c)
+		if err != nil {
+			c.Close()
 			return
 		}
-		h.waiting[sid] = item
-		h.mu.Unlock()
-
-		log.Printf("client attached, asking agent for session %s", sid)
-
-		request, _ := json.Marshal(map[string]string{"ctl": "open", "sid": sid})
-
-		release := func() {
-			h.dropWaiting(sid)
-		}
-
-		if err := control.WriteMessage(ws.OpText, request); err != nil {
-			release()
-			conn.Close()
+		command, _ := json.Marshal(map[string]string{"ctl": "open", "sid": s.id})
+		if err = control.WriteMessage(ws.OpText, command); err != nil {
+			h.end(s, "control write failed")
+			h.clearControl(control)
 			return
 		}
-
-		// 等待 PC 建好会话：成功后由 session handler 接管这条连接（这里不能读也不能关），
-		// 超时则关掉手机连接，让它自己重试。
+		t := time.NewTimer(attachTimeout)
+		defer t.Stop()
 		select {
-		case <-item.attached:
-			return
-
-		case <-time.After(20 * time.Second):
-			release()
-			conn.Close()
-			log.Printf("session %s attach timeout", sid)
+		case <-s.ready:
+		case <-s.done:
+		case <-t.C:
+			h.expireWaiting(s)
 		}
 	})
-
+	mux.HandleFunc("/remote/agent/session", func(w http.ResponseWriter, r *http.Request) {
+		if !agentAuthorized(cfg, r) {
+			http.Error(w, "unauthorized", 401)
+			return
+		}
+		s := h.waiting(r.URL.Query().Get("sid"))
+		if s == nil {
+			http.Error(w, "unknown or expired session", 404)
+			return
+		}
+		c, err := upgrade(w, r)
+		if err != nil {
+			return
+		}
+		if !h.attach(s, c) {
+			c.Close()
+			return
+		}
+		defer h.end(s, "session handler exit")
+		go heartbeat(c, s.done)
+		go heartbeat(s.client, s.done)
+		done := make(chan struct{}, 2)
+		go func() { _ = pump(s.client, c); h.end(s, "client direction ended"); done <- struct{}{} }()
+		go func() { _ = pump(c, s.client); h.end(s, "agent direction ended"); done <- struct{}{} }()
+		<-done
+		<-done
+	})
 	mux.HandleFunc("/remote/pair", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", 405)
+			return
+		}
 		var body struct {
 			Code  string `json:"code"`
 			Label string `json:"label"`
 		}
-
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body) != nil {
+			http.Error(w, "bad request", 400)
 			return
 		}
-
 		now := time.Now()
-
 		if body.Code != pairCode(cfg.Secret, now) && body.Code != pairCode(cfg.Secret, now.Add(-pairWindow)) {
-			http.Error(w, "invalid or expired code", http.StatusUnauthorized)
+			http.Error(w, "invalid or expired code", 401)
 			return
 		}
-
+		stateMu.Lock()
+		defer stateMu.Unlock()
 		state, err := loadState(cfg.StateFile)
 		if err != nil {
-			http.Error(w, "state error", http.StatusInternalServerError)
+			http.Error(w, "state error", 500)
 			return
 		}
-
-		deviceID := randomHex(8)
-		label := body.Label
-		if label == "" {
-			label = "device"
+		id := randomHex(8)
+		if body.Label == "" {
+			body.Label = "device"
 		}
-
-		state.Devices[deviceID] = Device{Label: label, IssuedAt: now.Unix()}
-
-		if err := saveState(cfg.StateFile, state); err != nil {
-			http.Error(w, "state error", http.StatusInternalServerError)
+		state.Devices[id] = Device{Label: body.Label, IssuedAt: now.Unix()}
+		if saveState(cfg.StateFile, state) != nil {
+			http.Error(w, "state error", 500)
 			return
 		}
-
-		log.Printf("paired device %s (%s)", deviceID, label)
-
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"token":    issueToken(cfg.Secret, deviceID, now.Unix()),
-			"deviceId": deviceID,
-		})
+		_ = json.NewEncoder(w).Encode(map[string]string{"token": issueToken(cfg.Secret, id, now.Unix()), "deviceId": id})
 	})
-
 	mux.HandleFunc("/remote/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":           true,
-			"agentOnline":  h.controlConn() != nil,
-			"clientOnline": h.active > 0,
-		})
+		_ = json.NewEncoder(w).Encode(h.health())
 	})
-
-	log.Printf("relay listening on %s", cfg.Listen)
-
-	server := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	return server.ListenAndServe()
+	return mux
 }
-
+func serve(cfg *Config) error {
+	log.Printf("relay listening on %s", cfg.Listen)
+	return (&http.Server{Addr: cfg.Listen, Handler: newHandler(cfg, newHub()), ReadHeaderTimeout: 10 * time.Second}).ListenAndServe()
+}
 func main() {
-	configPath := "config.json"
-	args := os.Args[1:]
-
-	flags := flag.NewFlagSet("fjk-remote", flag.ExitOnError)
-	flags.StringVar(&configPath, "config", configPath, "config file path")
-	_ = flags.Parse(args)
-
-	command := "serve"
-	if flags.NArg() > 0 {
-		command = flags.Arg(0)
+	fs := flag.NewFlagSet("fjk-remote", flag.ExitOnError)
+	path := fs.String("config", "config.json", "config file path")
+	_ = fs.Parse(os.Args[1:])
+	cmd := "serve"
+	if fs.NArg() > 0 {
+		cmd = fs.Arg(0)
 	}
-
-	cfg, err := loadConfig(configPath)
+	cfg, err := loadConfig(*path)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
-
-	switch command {
+	switch cmd {
 	case "serve":
-		if err := serve(cfg); err != nil {
-			log.Fatalf("serve: %v", err)
+		if err = serve(cfg); err != nil {
+			log.Fatal(err)
 		}
-
 	case "pair":
 		now := time.Now()
-		secondsLeft := int64(pairWindow.Seconds()) - now.Unix()%int64(pairWindow.Seconds())
-		fmt.Printf("配对码: %s（约 %d 分钟内有效）\n", pairCode(cfg.Secret, now), secondsLeft/60+1)
-
+		fmt.Printf("配对码: %s（约 %d 分钟内有效）\n", pairCode(cfg.Secret, now), (int64(pairWindow/time.Second)-now.Unix()%int64(pairWindow/time.Second))/60+1)
 	case "token":
-		state, err := loadState(cfg.StateFile)
-		if err != nil {
-			log.Fatalf("state: %v", err)
+		s, e := loadState(cfg.StateFile)
+		if e != nil {
+			log.Fatal(e)
 		}
-
-		deviceID := randomHex(8)
-		state.Devices[deviceID] = Device{Label: "cli", IssuedAt: time.Now().Unix()}
-
-		if err := saveState(cfg.StateFile, state); err != nil {
-			log.Fatalf("state: %v", err)
+		id := randomHex(8)
+		now := time.Now().Unix()
+		s.Devices[id] = Device{Label: "cli", IssuedAt: now}
+		if e = saveState(cfg.StateFile, s); e != nil {
+			log.Fatal(e)
 		}
-
-		fmt.Println(issueToken(cfg.Secret, deviceID, time.Now().Unix()))
-
+		fmt.Println(issueToken(cfg.Secret, id, now))
 	case "devices":
-		state, err := loadState(cfg.StateFile)
-		if err != nil {
-			log.Fatalf("state: %v", err)
+		s, e := loadState(cfg.StateFile)
+		if e != nil {
+			log.Fatal(e)
 		}
-
-		for id, device := range state.Devices {
-			fmt.Printf("%s  %-12s  %s\n", id, device.Label, time.Unix(device.IssuedAt, 0).Format(time.RFC3339))
+		for id, d := range s.Devices {
+			fmt.Printf("%s  %-12s  %s\n", id, d.Label, time.Unix(d.IssuedAt, 0).Format(time.RFC3339))
 		}
-
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (serve|pair|token|devices)\n", command)
+		fmt.Fprintln(os.Stderr, "unknown command (serve|pair|token|devices)")
 		os.Exit(2)
 	}
 }
