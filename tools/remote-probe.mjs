@@ -73,6 +73,10 @@ function parseArgs(argv) {
       case '--dump':
         out.dump = true
         break
+      case '--params':
+        out.params = JSON.parse(next())
+        i += 1
+        break
       case '--bench':
         out.bench = Number(next())
         i += 1
@@ -427,7 +431,7 @@ async function main() {
     const method = rpcs[0]
     const samples = []
     for (let i = 0; i < args.bench; i += 1) {
-      const { elapsed } = await request(method, {})
+      const { elapsed } = await request(method, args.params ?? {})
       samples.push(elapsed)
     }
     samples.sort((a, b) => a - b)
@@ -442,7 +446,7 @@ async function main() {
 
   for (const method of rpcs) {
     try {
-      const { elapsed, result } = await request(method, {})
+      const { elapsed, result } = await request(method, args.params ?? {})
       if (args.dump) console.log(`--- ${method} result ---\n${JSON.stringify(result, null, 2).slice(0, 8000)}\n--- end ---`)
       console.log(`  ${method.padEnd(20)} ✓ ${elapsed.toFixed(0)} ms`)
     } catch (error) {
