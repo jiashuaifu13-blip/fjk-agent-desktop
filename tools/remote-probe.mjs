@@ -73,6 +73,14 @@ function parseArgs(argv) {
       case '--dump':
         out.dump = true
         break
+      case '--hold':
+        out.hold = Number(next())
+        i += 1
+        break
+      case '--wait-before':
+        out.waitBefore = Number(next())
+        i += 1
+        break
       case '--params':
         out.params = JSON.parse(next())
         i += 1
@@ -424,6 +432,8 @@ async function main() {
   const granted = hello?.scopes ?? hello?.operator?.scopes ?? null
   console.log(`授予的 scopes：${granted ? JSON.stringify(granted) : '（hello 里没给，需要调 RPC 才知道）'}`)
 
+  if (args.waitBefore > 0) { console.log(`  idle s before RPC `); await new Promise((r) => setTimeout(r, args.waitBefore * 1000)) }
+
   const rpcs = args.rpc.length > 0 ? args.rpc : ['sessions.list', 'status', 'models.list']
 
   // 延迟基准：同一 RPC 连打 N 次，输出 p50/p90/p99，用于区分"网关自身"与"经中继"的开销
@@ -455,6 +465,7 @@ async function main() {
     }
   }
 
+  if (args.hold > 0) { console.log(`  holding s `); await new Promise((r) => setTimeout(r, args.hold * 1000)) }
   socket.end()
   console.log('')
   console.log('探针结束')
