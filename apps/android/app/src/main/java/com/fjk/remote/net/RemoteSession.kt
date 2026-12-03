@@ -35,6 +35,8 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
     private var currentKey: String? = null
     private var activeRunId: String? = null
     private var historyEpoch = 0L
+    /** 审批订阅是否被网关拒绝（缺设备配对）；仅用于提示，不影响聊天。 */
+    private var approvalUnavailable = false
     private lateinit var protocol: GatewayProtocol
     private val socket: WsClient
 
@@ -132,8 +134,18 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
     }
 
     private suspend fun subscribe(key: String) {
-        protocol.request("sessions.messages.subscribe", JSONObject()
-            .put("key", key).put("includeApprovals", true))
+        // includeApprovals 要求"已配对设备 + operator.approvals"作用域，当前的 operator 连接
+        // 不满足（网关返回 INVALID_REQUEST）。降级为不带审批订阅，保证聊天可用；
+        // 审批通道后续用 device 配对解决，不要因此让整个会话报错。
+        try {
+            protocol.request("sessions.messages.subscribe", JSONObject()
+                .put("key", key).put("includeApprovals", true))
+        } catch (e: Exception) {
+            approvalUnavailable = true
+            _error.value = "审批订阅不可用（需设备配对），聊天不受影响"
+            protocol.request("sessions.messages.subscribe", JSONObject()
+                .put("key", key).put("includeApprovals", false))
+        }
     }
 
     suspend fun sendChat(text: String) {

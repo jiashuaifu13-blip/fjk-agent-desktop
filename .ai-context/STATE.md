@@ -410,3 +410,27 @@ ROUND_REMOTE-M1-DONE（2026-12-02 深夜，手机远程：M1 常驻中继上线�
 - 工具链现状（已核实）：只有 JDK 25（`D:\JDK`，AGP 不支持，需另装 JDK 17）；无 Android SDK
   （ANDROID_HOME 为空）；无 Gradle；C 盘剩 14.7 GB / D 盘剩 206.7 GB。
 - 待确认：①`apps/android/` 位置；②3–4 GB 下载许可。
+
+ROUND_REMOTE-M2-STAGE1（2026-12-03，Android 客户端第一阶段打通）:
+- 交付来自网页 AI（方案主笔），本地助手落地 + 兼容调整 + 构建 + 真机验收。
+- 结果：手机（Android，真机）经 `wss://fjksp.cn/remote/client` 中继连到家中 Gateway，
+  可列会话（2 条真实会话）、发消息看流式回复、让 Agent 在电脑上真实执行命令（打开网易云音乐成功）。
+- 工程：`apps/android/`，Kotlin 2.0.21 + Compose(BOM 2024.09.00) + OkHttp 4.12，
+  单模块 `com.fjk.remote`，compileSdk 34 / minSdk 26，AGP 8.5.2 / Gradle 8.7，APK 9.64 MB。
+- 工具链（本机 D 盘）：`D:\Android\{jdk17, gradle\gradle-8.7, Sdk, gradle-home}`。
+  wrapper 的 `distributionUrl` 指向 services.gradle.org，国内会 Connection reset 挂死，
+  故本机构建用已安装的 Gradle 8.7（wrapper 文件仍保留）。
+- 三处协议对齐（详见 `docs/remote/M2-android.md`）：
+  ① 流式事件名是 `agent` + `payload.stream`/`data.delta`，不是 `chat`/`session.message`；
+  ② RPC 结果可能在 `payload` 而非 `result`，只读 result 会让**所有 RPC 静默返回空对象**
+     （表现为会话列表空且不报错）——这是本次最关键的修复；
+  ③ connect 需要 `operator.sessions.read/write`。
+- 已知限制：`sessions.messages.subscribe includeApprovals` 需要「已配对设备」，
+  当前 operator 连接不满足，已降级订阅（聊天可用、审批暂不可用）；要支持审批需接 device 配对。
+- 性能基线（同机 30 次 `status`）：直连 p50 43 / p99 144 ms；经中继 p50 288 / p99 778 ms；
+  建连直连 4 ms、经中继 559 ms。中继额外约 245 ms(p50)/630 ms(p99)，且只影响首字，不影响流式推送。
+- 用户反馈：手机端打字与流式手感尚可，暂不优化交互；但桌面端与手机端都能感到**对话响应慢**，
+  怀疑模型 TTFT 为主，**目前没有 TTFT 数据**。
+- 下一步（用户已定：先做 P1 渲染合并）：手机端 delta 60 ms 合并窗口 + 列表上限裁剪；
+  之后 P0 度量（桌面+手机 TTFT 埋点）→ P2 传输（预热/保活/首屏）→ P3 模型对比。
+- 提交：`7ad876d`（M2 第一阶段落地，含三处兼容修复说明）。

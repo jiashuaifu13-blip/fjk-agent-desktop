@@ -50,7 +50,7 @@ Android App ──wss://fjksp.cn/remote──► Nginx（现有）
 |---|---|---|---|
 | P0 | SSH 反向隧道打通链路 | `docs/remote/P0-tunnel-runbook.md` + `tools/remote-probe.mjs` | ✅ 已打通（connect 257 ms） |
 | P1 | 常驻中继（Go，systemd）+ PC Agent | `remote/` 源码 + `docs/remote/M1-relay.md` | ✅ **已上线**（公网 connect 392–404 ms，连续两次会话通过） |
-| P2 | Android v1 客户端（原生 Kotlin） | APK：会话列表 / 聊天 / 审批 / 基础桌宠 | ⬜ 待开工 |
+| P2 | Android 客户端（原生 Kotlin） | `apps/android/` + `docs/remote/M2-android.md` | 🟡 **第一阶段已打通**（真机：会话/聊天/真实执行）；待做 P1 渲染合并、审批设备配对 |
 
 ## 四、Android v1 功能清单
 
