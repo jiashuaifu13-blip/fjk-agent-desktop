@@ -11,7 +11,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -29,6 +31,7 @@ fun ChatScreen(
     messages: List<RemoteSession.ChatLine>,
     busy: Boolean,
     error: String?,
+    approvalNotice: String? = null,
     onBack: () -> Unit,
     onSend: (String) -> Unit,
     onAbort: () -> Unit
@@ -44,6 +47,7 @@ fun ChatScreen(
             Button(onClick = onAbort) { Text("停止生成") }
         }
         Text(sessionKey)
+        ApprovalNoticeBar(notice = approvalNotice)
         LazyColumn(modifier = Modifier.weight(1f), state = scroll) {
             items(messages, key = { it.identity }) { line ->
                 Text(
@@ -71,5 +75,22 @@ fun ChatScreen(
                 }
             }, enabled = draft.isNotBlank() && !busy) { Text("发送") }
         }
+    }
+}
+
+/** 审批订阅降级的独立提示：灰色条，不挡输入、不弹模态框、不清聊天历史。 */
+@Composable
+private fun ApprovalNoticeBar(notice: String?) {
+    if (notice.isNullOrBlank()) return
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+    ) {
+        Text(
+            text = notice,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            style = MaterialTheme.typography.bodySmall
+        )
     }
 }

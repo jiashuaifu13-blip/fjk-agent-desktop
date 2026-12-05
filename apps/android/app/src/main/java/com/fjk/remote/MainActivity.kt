@@ -52,6 +52,7 @@ private fun RemoteApp(tokens: TokenStore) {
     val sessions by remote.sessions.collectAsState()
     val messages by remote.chat.collectAsState()
     val approvals by remote.approvals.collectAsState()
+    val approvalNotice by remote.approvalNotice.collectAsState()
     var page by remember { mutableStateOf("connect") }
     var currentKey by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -117,6 +118,7 @@ private fun RemoteApp(tokens: TokenStore) {
                 messages = messages,
                 busy = busy || state != RemoteSession.State.READY,
                 error = uiError ?: remoteError ?: if (state != RemoteSession.State.READY) "连接恢复中…" else null,
+                approvalNotice = approvalNotice,
                 onBack = { page = "sessions" },
                 onSend = { text -> guarded { remote.sendChat(text) } },
                 onAbort = { guarded { remote.abortChat() } }

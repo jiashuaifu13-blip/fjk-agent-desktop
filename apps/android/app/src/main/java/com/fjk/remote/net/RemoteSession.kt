@@ -38,6 +38,16 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
     private val _events = MutableSharedFlow<GatewayFrame.Event>(extraBufferCapacity = 64)
     val events = _events.asSharedFlow()
 
+    // 审批订阅的附带提示，与 _error（真正的业务错误）分开，避免把降级说明伪装成故障。
+    private val _approvalNotice = MutableStateFlow<String?>(null)
+    val approvalNotice = _approvalNotice.asStateFlow()
+
+    // 仅主线程访问；串行化本实例发出的订阅请求，防止迟到的降级覆盖新订阅。
+    private val approvalSubscribeMutex = kotlinx.coroutines.sync.Mutex()
+    private var approvalSubscribeAttempt = 0L
+    private var approvalSubscribeFirstFailure: Exception? = null
+    private var approvalSubscribeFallbackFailure: Exception? = null
+
     private var currentKey: String? = null
     private var activeRunId: String? = null
     private var historyEpoch = 0L
@@ -95,6 +105,7 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
                     historyEpoch++
                     clearRun()
                     _approvals.value = emptyList()
+                    resetApprovalSubscriptionNotice()
                     protocol.transportClosed(reason)
                     _state.value = if (permanent) State.DISCONNECTED else State.CONNECTING
                     _error.value = reason
@@ -181,6 +192,7 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         _chat.value = emptyList()
         _sessions.value = emptyList()
         _approvals.value = emptyList()
+        resetApprovalSubscriptionNotice()
         acceptingTransport = false
         transportTicket++
         connectionEpoch++
@@ -213,6 +225,7 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         protocol.transportClosed("client disconnected")
         _state.value = State.DISCONNECTED
         _approvals.value = emptyList()
+        resetApprovalSubscriptionNotice()
         clearRun()
     }
 
@@ -242,6 +255,7 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         batcher.flush()
         if (!preserveCache && currentKey != key) perf.endAll("session_changed", nowNs())
         currentKey = key
+        resetApprovalSubscriptionNotice()
         val expected = ++historyEpoch
         if (!preserveCache) _chat.value = emptyList()
         val baseline = _chat.value.associateBy { it.identity }
@@ -270,16 +284,81 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         setChat((previous.filterNot { it.identity in liveIds } + live).distinctBy { it.identity })
     }
 
-    private suspend fun subscribe(key: String) {
+    private suspend fun subscribe(key: String): Unit = withContext(Dispatchers.Main.immediate) {
         val expected = historyEpoch
+        if (currentKey != key) return@withContext
+        val attempt = ++approvalSubscribeAttempt
+
+        fun isCurrent(): Boolean =
+            expected == historyEpoch && currentKey == key && attempt == approvalSubscribeAttempt
+
+        approvalSubscribeMutex.lock()
         try {
-            protocol.request("sessions.messages.subscribe", JSONObject().put("key", key).put("includeApprovals", true))
-        } catch (e: CancellationException) { throw e }
-        catch (e: Exception) {
-            if (expected != historyEpoch || currentKey != key) return
-            _error.value = "审批订阅不可用（需设备配对），聊天不受影响"
-            protocol.request("sessions.messages.subscribe", JSONObject().put("key", key).put("includeApprovals", false))
+            if (!isCurrent()) return@withContext
+            _approvalNotice.value = null
+            approvalSubscribeFirstFailure = null
+            approvalSubscribeFallbackFailure = null
+
+            try {
+                protocol.request(
+                    "sessions.messages.subscribe",
+                    JSONObject().put("key", key).put("includeApprovals", true)
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (first: Exception) {
+                if (!isCurrent()) return@withContext
+                approvalSubscribeFirstFailure = first
+
+                try {
+                    // 网关 schema 把 includeApprovals 定义为常量 true：
+                    // 普通订阅必须完全省略该字段，传 false 会报 must be equal to constant。
+                    protocol.request(
+                        "sessions.messages.subscribe",
+                        JSONObject().put("key", key)
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (second: Exception) {
+                    if (!isCurrent()) return@withContext
+                    approvalSubscribeFallbackFailure = second
+                    _approvalNotice.value = "审批和普通消息订阅均未成功，请检查连接后重试。"
+                    if (_error.value.isNullOrBlank()) {
+                        _error.value = "消息订阅失败，请检查连接后重试"
+                    }
+                    // 不抛异常：普通订阅失败不应阻断聊天调用链。
+                    return@withContext
+                }
+
+                if (!isCurrent()) return@withContext
+                val reason = first.message.orEmpty()
+                val permissionFailure = reason.contains("includeApprovals", ignoreCase = true) &&
+                    (reason.contains("paired device", ignoreCase = true) ||
+                        reason.contains("operator.approvals", ignoreCase = true) ||
+                        reason.contains("operator.admin", ignoreCase = true))
+                _approvalNotice.value = if (permissionFailure) {
+                    "审批订阅不可用（设备或权限限制），普通消息订阅已恢复。"
+                } else {
+                    "审批订阅未成功，已降级为普通消息订阅。"
+                }
+                return@withContext
+            }
+
+            if (!isCurrent()) return@withContext
+            _approvalNotice.value = null
+            approvalSubscribeFirstFailure = null
+            approvalSubscribeFallbackFailure = null
+        } finally {
+            approvalSubscribeMutex.unlock()
         }
+    }
+
+    /** 会话切换、断线、重连时清理审批提示与记录，避免旧结果污染新连接。 */
+    private fun resetApprovalSubscriptionNotice() {
+        ++approvalSubscribeAttempt
+        _approvalNotice.value = null
+        approvalSubscribeFirstFailure = null
+        approvalSubscribeFallbackFailure = null
     }
 
     suspend fun sendChat(text: String) {
