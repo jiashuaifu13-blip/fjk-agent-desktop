@@ -1,6 +1,15 @@
-# 手机端审批：D → A 执行方案（待评审）
+# 手机端审批：D → A 执行方案（已定稿，2026-12-05）
 
-**日期：2026-12-05** ｜ 状态：方案稿，待网页 AI 评审后落地
+**状态：用户已确认范围，可进入实施。**
+
+## 用户决策（2026-12-05）
+
+| 议题 | 决定 |
+|---|---|
+| 是否给手机 `operator.admin` | **接受**，直接给全权 |
+| 38 秒审批窗口是否够用 | **够用**，无需加通知或改超时设计 |
+| 是否先做 revoke 再放开 admin | **不需要**。手机丢失的兜底手段是关服务器 / 卸载网关 |
+| 因此不做的项 | `fjk-remote revoke` 子命令、令牌 TTL 缩短，均**移出本轮范围** |
 
 ## 一、实测结论（决定方案的关键事实）
 
@@ -68,12 +77,12 @@ catch { approvalUnavailable = true; subscribe(includeApprovals = false) }  // �
 | `ui/ApprovalSheet.kt` | 核对事件字段（见下方风险） |
 | `net/RemoteSession.kt` | 打开审批事件处理（`session.approval` / `exec.approval.requested` / `exec.approval.resolved`） |
 
-### 配套安全措施（必须一起做，否则不建议上线）
+### 配套安全措施（用户已决定：本轮不做）
 
 | 项 | 内容 | 原因 |
 |---|---|---|
-| A-sec1 | 中继增加 `fjk-remote revoke <deviceId>` 子命令（现在只有 list，无吊销） | 手机丢失时可立刻废掉 |
-| A-sec2 | 令牌有效期可配置（现在硬编码 90 天），默认降到 30 天 | 降低泄露窗口 |
+| ~~A-sec1~~ | ~~中继增加 revoke 子命令~~ | **移出范围**（用户兜底手段是关服务器/卸载网关） |
+| ~~A-sec2~~ | ~~令牌 TTL 缩短~~ | **移出范围**（同上） |
 | A-sec3 | 手机端审批卡明确显示"该操作将在电脑上执行" | 防误点 |
 
 ### 验收标准（A）
@@ -83,13 +92,13 @@ catch { approvalUnavailable = true; subscribe(includeApprovals = false) }  // �
 3. 点「允许」→ 电脑上命令真实执行；点「拒绝」→ 命令未执行
 4. 审批结束后卡片自动消失；超时后不残留
 5. 聊天/流式/执行回归通过
-6. 用 `fjk-remote revoke` 吊销手机后，手机再连接被拒
+6. （移出范围）吊销命令不做
 
 ### 难度与返工
 
 | 项 | 评估 |
 |---|---|
-| 工作量 | 1 天（scopes 0.5 小时 + 吊销命令 2 小时 + 真机审批验收 3 小时） |
+| 工作量 | 约 0.5 天（scopes 0.5 小时 + 事件字段核对 1 小时 + 真机审批验收 2–3 小时） |
 | 难度 | 中低（改动小，但验收需要真实审批，受 38 秒窗口限制） |
 | 返工风险 | **中（~25–30%）** |
 
@@ -106,7 +115,7 @@ catch { approvalUnavailable = true; subscribe(includeApprovals = false) }  // �
 | 批次 | 内容 | 提交信息 | 预估 |
 |---|---|---|---|
 | D | 降级修正 + 提示语 | `fix(android): 审批订阅降级改为省略字段，并修正误导性报错` | 2 小时 |
-| A1 | scopes + 吊销命令 + TTL 可配置 | `feat(android,relay): 手机端启用 operator.admin 以接收审批` | 半天 |
+| A1 | scopes 增加 operator.admin | `feat(android): 手机端启用 operator.admin 以接收审批` | 0.5 小时 |
 | A2 | 审批卡字段核对 + 真机验收 | `fix(android): 对齐审批事件字段并完成真机验收` | 半天 |
 
 ## 五、必须确认的前置条件
