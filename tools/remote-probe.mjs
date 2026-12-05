@@ -73,6 +73,10 @@ function parseArgs(argv) {
       case '--dump':
         out.dump = true
         break
+      case '--bearer':
+        out.bearer = next()
+        i += 1
+        break
       case '--hold':
         out.hold = Number(next())
         i += 1
@@ -195,7 +199,7 @@ function decodeFrame(buffer) {
   return { fin, opcode, payload, rest: buffer.subarray(offset + len), frames: 1 }
 }
 
-function connect(url, origin, timeoutMs) {
+function connect(url, origin, timeoutMs, bearer) {
   const parsed = new URL(url)
   const secure = parsed.protocol === 'wss:'
   const host = parsed.hostname
@@ -228,7 +232,7 @@ function connect(url, origin, timeoutMs) {
       ]
 
       if (origin) lines.push(`Origin: ${origin}`)
-
+      if (bearer) lines.push(`Authorization: Bearer ${bearer}`)
       socket.write(`${lines.join('\r\n')}\r\n\r\n`)
     }
 
@@ -327,7 +331,7 @@ async function main() {
   console.log(`token       ${token.length} 字符（不打印内容）`)
   console.log('')
 
-  const { socket, listeners } = await connect(args.url, args.origin, args.timeoutMs)
+  const { socket, listeners } = await connect(args.url, args.origin, args.timeoutMs, args.bearer)
 
   const pending = new Map()
   let nextId = 1
