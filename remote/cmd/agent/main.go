@@ -1,4 +1,4 @@
-﻿// fjk-remote agent：跑在 PC 上的出站连接器。
+// fjk-remote agent：跑在 PC 上的出站连接器。
 //
 //   - 维持一条到中继的控制连接（/remote/agent），带心跳
 //   - 中继说「有个手机要连」时，为它新开一条中继会话连接（/remote/agent/session）
@@ -161,6 +161,11 @@ func keepalive(conn *ws.Conn, stop <-chan struct{}) {
 			return
 		case <-ticker.C:
 			if err := conn.WriteMessage(ws.OpPing, nil); err != nil {
+				conn.Close()
+				return
+			}
+			if err := sendControlPresence(conn); err != nil {
+				conn.Close()
 				return
 			}
 		}
@@ -174,6 +179,10 @@ func runOnce(cfg *Config) error {
 		return fmt.Errorf("dial relay: %w", err)
 	}
 	defer control.Close()
+
+	if err := sendControlPresence(control); err != nil {
+		return fmt.Errorf("send control presence: %w", err)
+	}
 
 	log.Printf("control connected: relay=%s gateway=%s", cfg.RelayURL, cfg.Target)
 

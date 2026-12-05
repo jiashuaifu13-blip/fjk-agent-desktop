@@ -30,6 +30,7 @@ class WsClient(
     private val lock = Any()
     private var socket: WebSocket? = null
     private var endpoint: String? = null
+    private var bearer: String? = null
     private var retry: Job? = null
     private var watchdog: Job? = null
     private var generation = 0L
@@ -38,11 +39,12 @@ class WsClient(
     private var ready = false
     private var failures = 0
 
-    fun connect(url: String) = synchronized(lock) {
+    fun connect(url: String, bearer: String? = null) = synchronized(lock) {
         stopLocked()
         stopped = false
         failures = 0
         endpoint = url
+        this.bearer = bearer
         openLocked()
     }
 
@@ -53,7 +55,12 @@ class WsClient(
         ready = false
         // Bound both HTTP upgrade and the full Gateway challenge/connect phase.
         armWatchdog(epoch, 25_000, "中继连接超时")
-        socket = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+        // 设备令牌走 Authorization 头，不再拼进 URL（URL 会进 nginx access log）。
+        // 重连走的也是这里，因此 header 会随每次 openLocked 一起重建。
+        val request = Request.Builder().url(url).apply {
+            bearer?.let { header("Authorization", "Bearer $it") }
+        }.build()
+        socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) = synchronized(lock) {
                 if (!current(epoch)) { webSocket.cancel(); return@synchronized }
                 open = true
@@ -150,6 +157,7 @@ class WsClient(
         watchdog?.cancel(); watchdog = null
         socket?.cancel(); socket = null
         endpoint = null
+        bearer = null
     }
 
     fun close() = synchronized(lock) { stopLocked() }

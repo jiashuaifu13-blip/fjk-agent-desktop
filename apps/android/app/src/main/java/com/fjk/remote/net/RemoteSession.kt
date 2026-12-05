@@ -14,7 +14,6 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -191,10 +190,11 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         protocol.transportClosed("transport replaced")
         _error.value = null
         _state.value = State.CONNECTING
-        val url = "https://fjksp.cn/remote/client".toHttpUrl().newBuilder()
-            .addQueryParameter("token", device).build().toString().replaceFirst("https://", "wss://")
+        // 设备令牌改走 Authorization 头（见 WsClient.connect 的 bearer 参数），
+        // URL 里不再带 token，避免出现在 nginx access log 里。
+        val url = "wss://fjksp.cn/remote/client"
         acceptingTransport = true
-        socket.connect(url)
+        socket.connect(url, device)
     }
 
     fun disconnect() {

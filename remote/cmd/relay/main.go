@@ -151,6 +151,7 @@ type hub struct {
 	mu      sync.Mutex
 	control *ws.Conn
 	current *session
+	presence controlPresence
 }
 
 func newHub() *hub { return &hub{} }
@@ -176,7 +177,7 @@ func (h *hub) end(s *session, reason string) {
 	defer h.mu.Unlock()
 	h.endLocked(s, reason)
 }
-func (h *hub) replaceControl(c *ws.Conn) {
+func (h *hub) replaceControlRaw(c *ws.Conn) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.control != nil {
@@ -185,7 +186,7 @@ func (h *hub) replaceControl(c *ws.Conn) {
 	}
 	h.control = c
 }
-func (h *hub) clearControl(c *ws.Conn) {
+func (h *hub) clearControlRaw(c *ws.Conn) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.control == c {
@@ -290,6 +291,7 @@ func pump(src, dst *ws.Conn) error {
 func newHandler(cfg *Config, h *hub) http.Handler {
 	mux := http.NewServeMux()
 	var stateMu sync.Mutex
+	mux.HandleFunc("/remote/agent/paircode", agentPairCodeHandler(cfg))
 	mux.HandleFunc("/remote/agent", func(w http.ResponseWriter, r *http.Request) {
 		if !agentAuthorized(cfg, r) {
 			http.Error(w, "unauthorized", 401)
@@ -306,14 +308,18 @@ func newHandler(cfg *Config, h *hub) http.Handler {
 		go heartbeat(c, done)
 		log.Print("agent control connected")
 		for {
-			if _, _, err = c.ReadMessage(); err != nil {
+			op, payload, err := c.ReadMessage()
+			if err != nil {
 				log.Print("agent control read ended")
 				return
+			}
+			if op == ws.OpText && isControlPresence(payload) {
+				h.observeControlPresence(c, time.Now())
 			}
 		}
 	})
 	mux.HandleFunc("/remote/client", func(w http.ResponseWriter, r *http.Request) {
-		device, err := parseToken(cfg.Secret, r.URL.Query().Get("token"))
+		device, err := parseToken(cfg.Secret, clientRequestToken(r))
 		if err != nil {
 			http.Error(w, "unauthorized", 401)
 			return
@@ -426,8 +432,14 @@ func newHandler(cfg *Config, h *hub) http.Handler {
 	return mux
 }
 func serve(cfg *Config) error {
+	p, err := openPresence(cfg.StateFile + ".presence.json")
+	if err != nil {
+		return fmt.Errorf("open presence: %w", err)
+	}
+	h := newHub()
+	h.presence.store = p
 	log.Printf("relay listening on %s", cfg.Listen)
-	return (&http.Server{Addr: cfg.Listen, Handler: newHandler(cfg, newHub()), ReadHeaderTimeout: 10 * time.Second}).ListenAndServe()
+	return (&http.Server{Addr: cfg.Listen, Handler: newHandler(cfg, h), ReadHeaderTimeout: 10 * time.Second}).ListenAndServe()
 }
 func main() {
 	fs := flag.NewFlagSet("fjk-remote", flag.ExitOnError)
