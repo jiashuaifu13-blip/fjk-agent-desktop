@@ -479,3 +479,27 @@ ROUND_REMOTE-TTFT（2026-12-03 晚，TTFT 基线实测 34 条）:
 - 文档：docs/remote/perf-and-ops-notes.md 第八节（TTFT 实测）已补；P1 项标记完成。
 - 提交：393xxxx 之后本次为 TTFT 文档补记。
 - 待办：PC agent 与桌面端当前未运行（中继 agentOnline=false）；审批需 device 配对；桌宠 M3 未开始。
+
+ROUND_REMOTE-CONNECT-UX-PLAN（2026-12-05，连接体验优化方案初稿，待网页 AI 评审）:
+- 用户诉求：电脑开机状态下，手机端要更容易连上桌面端；按性价比做开发。
+- 实测服务器负荷（结论：这些改动无实质影响）：中继进程 2.2 MB
+  （MemoryCurrent=2342912，限额 128 MB）；系统可用 587/990 MB；磁盘 28 G 可用；中继仅 2 条常驻 WS。
+- 五个痛点与证据：
+  ①电脑重启后 Agent 不自启（12-05 11:04 实测 agentOnline=false，HKCU Run 项已消失）；
+  ②连接页要手输 48 位 Gateway Token + 6 位配对码；
+  ③配对码需服务器 sudo 生成（config 为 root:fjkremote 0640）；
+  ④手机不知道电脑是否在线，失败只能看到 409/超时；
+  ⑤deviceToken 在 URL 查询串，nginx access log 可见明文。
+- 四项开发（初稿）：
+  P0-1 Agent 可靠自启（0.5 天）：启动文件夹 + 守护；
+  P0-2 配对时由 Agent 读本机 gateway.auth.token 一并下发，手机免输 Token（1 天）；
+  P1-1 中继新增 agentKey 鉴权的配对码接口，桌面端显示 6 位码，去掉 sudo 依赖（0.5 天）；
+  P1-2 手机端复用 /remote/health 显示电脑在线状态与最后在线时间（0.5 天）；
+  P2 扫码配对（zxing，1.5 天，暂不做）。
+- 建议批次：第一批 P0-1+P1-1+P1-2（1.5 天）→ 第二批 P0-2（1 天）→ 第三批可选 P2。
+- 文档：docs/remote/connect-ux-plan.md（含五个待网页 AI 评审的问题：
+  Token 下发安全边界、配对码接口鉴权与防重放、自启方式取舍、最后在线时间存放、批次拆分）。
+- 流程：按恢复卡回到「网页 AI 为主力开发」模式——本方案先交网页 AI 评审，
+  再由其产出最终方案与完整代码（D:\pet-deepseek-temp，附 MANIFEST），本地助手落地验收。
+- 当前环境：Gateway 18789 运行中；PC Agent 已于 11:14 手动拉起（agentOnline=true）；
+  桌面端未运行；`sessionIdleTtlMs=3600000` 仍生效。
