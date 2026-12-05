@@ -91,10 +91,15 @@ class GatewayProtocol(
                                 .put("version", "0.1.0").put("mode", "backend").put("platform", "android"))
                             .put("auth", JSONObject().put("token", gatewayToken))
                             .put("role", "operator")
-                            .put("scopes", JSONArray().put("operator.read")
-                                .put("operator.write").put("operator.approvals")
-                                // 会话列表/订阅需要 sessions 作用域，桌面端也是这四个 + admin
-                                .put("operator.sessions.read").put("operator.sessions.write"))
+                            // 审批订阅实测需要 operator.admin（仅有 approvals 会被网关拒绝），
+                            // 用户已明确授权手机端持有该权限；其余四项保留以兼容版本差异。
+                            .put("scopes", JSONArray()
+                                .put("operator.read")
+                                .put("operator.write")
+                                .put("operator.approvals")
+                                .put("operator.sessions.read")
+                                .put("operator.sessions.write")
+                                .put("operator.admin"))
                         val id = sequence.incrementAndGet().toString()
                         connectId = id
                         val pendingConnect = CompletableDeferred<JSONObject>()
