@@ -459,3 +459,23 @@ ROUND_REMOTE-PERF（2026-12-03 晚，对话"慢"的根因定位与修复）:
   教训已写入 `docs/remote/perf-and-ops-notes.md` 第四节。
 - 新增文档：`docs/remote/perf-and-ops-notes.md`（结论速查、日志读法、运维铁律、待修项、优化优先级）。
 - 下一步候选（按性价比）：修中继 active 泄漏 → 精简 system-prompt → 减少技能 → 连接预热 → device 配对开审批。
+
+ROUND_REMOTE-TTFT（2026-12-03 晚，TTFT 基线实测 34 条）:
+- 采集方式：Android 埋点，adb logcat -s FJK_PERF，JSON 字段
+  enqueueMs/ackMs/ttftMs/uiFirstMs/batchMs/totalMs/outcome。
+- 34 条全部 completed，3 条 >=10s 视为异常单列。
+  ACK  全部 p50 236 / p90 249 / max 1792 ms；剔除后 p50 235 / p90 249 / p99 1692 ms。
+  TTFT 全部 p50 1738 / p90 6254 / max 149662 ms；剔除后 p50 1735 / p90 2625 / p99 6254 ms。
+  total 全部 p50 1934 / p90 7225；剔除后 p50 1906 / p90 3723 / p99 7225 ms。
+- 三条异常归因：①冷启动首条 18489ms（preparation 15700、bundle-tools 8033）；
+  ②21602ms（空闲重建 + provider 慢）；③149662ms（模型 provider 卡顿，2.5 分钟内网关日志几乎为空）。
+- 结论：链路不是瓶颈（ACK p90 249ms）；正常 TTFT p50 1.74s / p90 2.63s，与主流 Agent 相当；
+  长尾来自空闲后工具包重建（TTL 已缓解）与上游 provider 抖动（客户端无法解决）。
+- uiFirstMs 与 ttftMs 差 1-10ms，说明 P1 的 60ms 合并窗口未引入可观延迟；
+  注意 uiFirstMs 是状态发布时间，非屏幕实际绘制。
+- 中继 v2 自测（2026-12-03）：7 项里 6 通过、1 部分。证据：空闲 95s 后 sessions.list 164ms；
+  旧连接在场时新连接 540ms 接管；不同设备 409；强杀 TCP 后 3s 回 idle、重连 367ms；
+  kill Agent 后 agentOnline=false/idle，重启后恢复；旧 handler 清除新会话仅单测覆盖。
+- 文档：docs/remote/perf-and-ops-notes.md 第八节（TTFT 实测）已补；P1 项标记完成。
+- 提交：393xxxx 之后本次为 TTFT 文档补记。
+- 待办：PC agent 与桌面端当前未运行（中继 agentOnline=false）；审批需 device 配对；桌宠 M3 未开始。
