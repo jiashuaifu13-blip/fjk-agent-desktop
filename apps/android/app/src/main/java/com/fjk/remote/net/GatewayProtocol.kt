@@ -14,7 +14,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 sealed interface GatewayFrame {
-    data class Response(val id: String, val ok: Boolean, val result: JSONObject?, val error: JSONObject?) : GatewayFrame
+    data class Response(val id: String, val ok: Boolean, val result: Any?, val error: JSONObject?) : GatewayFrame
     data class Event(val name: String, val payload: JSONObject) : GatewayFrame
     data class Request(val id: String, val method: String, val params: JSONObject) : GatewayFrame
 }
@@ -28,7 +28,7 @@ class GatewayProtocol(
     private val onEvent: (GatewayFrame.Event) -> Unit,
     private val onError: (String) -> Unit
 ) {
-    private data class Pending(val epoch: Long, val deferred: CompletableDeferred<JSONObject>)
+    private data class Pending(val epoch: Long, val deferred: CompletableDeferred<Any?>)
     private val pending = ConcurrentHashMap<String, Pending>()
     private val sequence = AtomicLong(0)
     private val lock = Any()
@@ -102,7 +102,7 @@ class GatewayProtocol(
                                 .put("operator.admin"))
                         val id = sequence.incrementAndGet().toString()
                         connectId = id
-                        val pendingConnect = CompletableDeferred<JSONObject>()
+                        val pendingConnect = CompletableDeferred<Any?>()
                         pending[id] = Pending(epoch, pendingConnect)
                         scope.launch {
                             try {
@@ -143,7 +143,11 @@ class GatewayProtocol(
         }
     }
 
-    suspend fun request(method: String, params: JSONObject = JSONObject(), timeoutMs: Long = 20_000): JSONObject {
+    suspend fun request(method: String, params: JSONObject = JSONObject(), timeoutMs: Long = 20_000): JSONObject =
+        (requestAny(method, params, timeoutMs) as? JSONObject) ?: JSONObject()
+
+    /** 返回原始结果：网关有些方法（如 exec.approval.list）返回数组而非对象。 */
+    suspend fun requestAny(method: String, params: JSONObject = JSONObject(), timeoutMs: Long = 20_000): Any? {
         val (id, item) = synchronized(lock) {
             if (!ready) throw IOException("Gateway is not connected")
             val id = sequence.incrementAndGet().toString()
@@ -170,7 +174,7 @@ class GatewayProtocol(
             "res" -> GatewayFrame.Response(
                 obj.getString("id"), obj.optBoolean("ok"),
                 // 网关可能把结果放在 result，也可能放在 payload（桌面端 Rust/JS 两处都做了兼容）
-                obj.optJSONObject("result") ?: obj.optJSONObject("payload"),
+                obj.opt("result") ?: obj.opt("payload"),
                 obj.optJSONObject("error")
             )
             "event" -> GatewayFrame.Event(obj.getString("event"), obj.optJSONObject("payload") ?: JSONObject())

@@ -23,7 +23,7 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
     enum class State { DISCONNECTED, CONNECTING, HANDSHAKING, READY }
     data class SessionEntry(val key: String, val title: String)
     data class ChatLine(val role: String, val text: String, val identity: String = UUID.randomUUID().toString())
-    data class Approval(val id: String, val title: String, val sessionKey: String?)
+    data class Approval(val id: String, val title: String, val sessionKey: String?, val expiresAtMs: Long? = null)
 
     private val _state = MutableStateFlow(State.DISCONNECTED)
     val state = _state.asStateFlow()
@@ -104,7 +104,7 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
                     connectionEpoch++
                     historyEpoch++
                     clearRun()
-                    _approvals.value = emptyList()
+                    // 断线不清空审批：重连后由 syncPendingApprovals() 与网关校正。
                     resetApprovalSubscriptionNotice()
                     protocol.transportClosed(reason)
                     _state.value = if (permanent) State.DISCONNECTED else State.CONNECTING
@@ -282,6 +282,7 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         val live = _chat.value.filter { !preserveCache || baseline[it.identity] != it }
         val liveIds = live.mapTo(hashSetOf()) { it.identity }
         setChat((previous.filterNot { it.identity in liveIds } + live).distinctBy { it.identity })
+        syncPendingApprovals()
     }
 
     private suspend fun subscribe(key: String): Unit = withContext(Dispatchers.Main.immediate) {
@@ -408,9 +409,56 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
     }
 
     suspend fun resolveApproval(id: String, allow: Boolean) = withContext(Dispatchers.Main.immediate) {
-        protocol.request("exec.approval.resolve", JSONObject().put("id", id)
-            .put("decision", if (allow) "allow-once" else "deny"))
+        try {
+            protocol.request("exec.approval.resolve", JSONObject().put("id", id)
+                .put("decision", if (allow) "allow-once" else "deny"))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 已过期/已在桌面处理/断线：本地卡必须移除，避免用户反复点击一个不存在的审批。
+            _approvals.value = _approvals.value.filterNot { it.id == id }
+            _error.value = "审批处理失败（可能已过期或已在别处处理）"
+            return@withContext
+        }
         _approvals.value = _approvals.value.filterNot { it.id == id }
+    }
+
+    /**
+     * 断线重连或切换会话后，用网关的待办审批列表校正本地卡片。
+     * 卡片只存在于内存，不重拉就会在重连后消失（桌面端仍挂着）。
+     */
+    private suspend fun syncPendingApprovals() = withContext(Dispatchers.Main.immediate) {
+        val key = currentKey ?: return@withContext
+        val expected = historyEpoch
+        val raw = try {
+            protocol.requestAny("exec.approval.list")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return@withContext
+        }
+        if (expected != historyEpoch || currentKey != key) return@withContext
+        val array = raw as? JSONArray ?: return@withContext
+        val pending = buildList {
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                if (item.optString("approvalKind").ifBlank { "exec" } != "exec") continue
+                val id = item.optString("id")
+                if (id.isBlank()) continue
+                val sessionKey = item.optString("sessionKey")
+                if (sessionKey.isNotBlank() && sessionKey != key) continue
+                val command = item.optString("command").ifBlank { item.optString("request") }
+                add(
+                    Approval(
+                        id = id,
+                        title = command.ifBlank { "执行审批请求" },
+                        sessionKey = sessionKey.takeIf { it.isNotBlank() },
+                        expiresAtMs = item.optLong("expiresAtMs").takeIf { it > 0 }
+                    )
+                )
+            }
+        }
+        _approvals.value = pending
     }
 
     private fun clearRun() {
@@ -429,7 +477,9 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
                 if (id.isNotBlank() && _approvals.value.none { it.id == id }) {
                     val key = p.optString("sessionKey").ifBlank { inner.optString("sessionKey") }
                     val title = inner.optString("command").ifBlank { inner.optString("description") }.ifBlank { "执行审批请求" }
-                    _approvals.value = _approvals.value + Approval(id, title, key.takeIf { it.isNotBlank() })
+                    val expires = inner.optLong("expiresAtMs").takeIf { it > 0 }
+                        ?: p.optLong("expiresAtMs").takeIf { it > 0 }
+                    _approvals.value = _approvals.value + Approval(id, title, key.takeIf { it.isNotBlank() }, expires)
                 }
             }
             "exec.approval.resolved" -> {
