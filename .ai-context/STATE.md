@@ -503,3 +503,29 @@ ROUND_REMOTE-CONNECT-UX-PLAN（2026-12-05，连接体验优化方案初稿，待
   再由其产出最终方案与完整代码（D:\pet-deepseek-temp，附 MANIFEST），本地助手落地验收。
 - 当前环境：Gateway 18789 运行中；PC Agent 已于 11:14 手动拉起（agentOnline=true）；
   桌面端未运行；`sessionIdleTtlMs=3600000` 仍生效。
+
+ROUND_REMOTE-CONNECT-UX-BATCH1（2026-12-05，Batch 1 = A+B+C 已落地，待生产部署授权）:
+- 网页 AI 交付 fjk-connect-ux-v1-batch1（5 个 Go 新增文件 + INTEGRATION.md/ACCEPTANCE.md/MANIFEST.md）。
+  按 INTEGRATION.md 完成 A1–A7、B1、C1 接入；提交 1d28041。
+- A：控制连接 presence。新增 connect_ux_presence.go：
+  controlPresence（锁序 presence.mu → hub.mu，磁盘 I/O 不在 hub.mu 内）；
+  replaceControl/clearControl 改名 Raw 保留原体，对外用新包装器（旧调用点不变）；
+  /remote/agent 读循环收到 OpText 且等于 {"ctl":"presence","v":1} 时 observe；
+  serve() 用 StateFile+".presence.json"，打开失败则启动报错。
+  Agent 侧：连上即发一次 presence，keepalive 每 20s 追加。
+- B：/remote/agent/paircode（agentKey Header 鉴权，仅 POST，no-store，返回 code+expiresAt）。
+- C：/remote/client 令牌改 clientRequestToken(r)：Header 优先，畸形 Header 绝不回退 URL；
+  Android 侧 WsClient.connect(url, bearer) 走 Authorization 头，RemoteSession URL 去掉 token，
+  重连路径共用 openLocked 自动带头。
+- 本机验收（Windows Go 1.27 + 真实 internal/ws）：vet PASS、test PASS、
+  TestConnectUX 9 用例全 PASS；隔离候选实例 28791 上负向 4 条全 401、
+  agentKey 取码 200（六位 + expiresAt）、已认证 GET 405；
+  新 Agent 连上后 presence 文件生成；kill Agent 后 agentOnline=false 且 lastSeenAt 未被刷新为断线时刻。
+  Gateway 18789 全程未重启、未改配置。
+- 服务器验收（Go 1.20.14，仅编译/test，未部署）：vet PASS、test PASS、
+  CGO 构建两个二进制成功；`go test -race` 本机与服务器均不可用（缺 64 位 gcc / cgo），记 NOT RUN。
+- 待授权（未执行）：①部署 Relay/Agent 到生产（需 systemctl restart fjk-remote）；
+  ②Nginx 日志脱敏（历史 URL 里的 deviceToken 仍在 access log，需单独治理）；
+  ③真机 APK 验证 Header 路径；④配对端点无限流、码可重复兑换（已知安全遗留）。
+- 未做（按用户要求留到下一批）：/remote/control/launch、Agent 自启、Android 在线状态 UI、
+  P0-2 配对下发 Gateway Token。
