@@ -32,6 +32,7 @@ function badgeClass(tone: BadgeTone): string {
 export function RemoteCard() {
   const [status, setStatus] = useState<RemoteAgentStatus | null>(null)
   const [health, setHealth] = useState<RelayHealth | null>(null)
+  const [healthError, setHealthError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<string | null>(null)
   const mounted = useRef(true)
@@ -50,12 +51,22 @@ export function RemoteCard() {
         cache: 'no-store',
       })
       if (response.ok) {
-        if (mounted.current) setHealth((await response.json()) as RelayHealth)
+        const payload = (await response.json()) as RelayHealth
+        if (mounted.current) {
+          setHealth(payload)
+          setHealthError(null)
+        }
       } else if (mounted.current) {
         setHealth(null)
+        setHealthError(`HTTP ${response.status}`)
       }
-    } catch {
-      if (mounted.current) setHealth(null)
+    } catch (cause) {
+      // 跨域被拦、断网、中继不可达都会走到这里：
+      // 不能把"读不到状态"显示成"手机未连接"，否则会误导排查方向。
+      if (mounted.current) {
+        setHealth(null)
+        setHealthError(String(cause))
+      }
     }
   }, [])
 
@@ -105,11 +116,12 @@ export function RemoteCard() {
   }
 
   const running = status?.running === true
+  const healthUnknown = health === null && healthError !== null
   const agentOnline = health?.agentOnline === true
   const phoneOnline = health?.clientState === 'active'
 
   const connectorTone: BadgeTone = running ? 'ok' : 'neutral'
-  const pcTone: BadgeTone = agentOnline ? 'ok' : running ? 'pending' : 'neutral'
+  const pcTone: BadgeTone = agentOnline ? 'ok' : healthUnknown ? 'neutral' : running ? 'pending' : 'neutral'
   const phoneTone: BadgeTone = phoneOnline ? 'ok' : 'neutral'
 
   return (
@@ -123,10 +135,10 @@ export function RemoteCard() {
             {status?.pid ? ` · PID ${status.pid}` : ''}
           </span>
           <span className={badgeClass(pcTone)}>
-            电脑{agentOnline ? '在线' : running ? '连接中' : '离线'}
+            电脑{agentOnline ? '在线' : healthUnknown ? '状态未知' : running ? '连接中' : '离线'}
           </span>
           <span className={badgeClass(phoneTone)}>
-            手机{phoneOnline ? '已连接' : '未连接'}
+            手机{phoneOnline ? '已连接' : healthUnknown ? '状态未知' : '未连接'}
           </span>
         </div>
 
@@ -169,6 +181,11 @@ export function RemoteCard() {
         )}
         {!agentOnline && running && (
           <div className="fjk-persona-note">连接器已启动但中继未确认在线，通常几秒后自动恢复。</div>
+        )}
+        {healthUnknown && (
+          <div className="fjk-persona-note">
+            无法读取中继状态（{healthError}）。这不等于手机未连接，请检查网络或稍后刷新。
+          </div>
         )}
         {note && <div className="fjk-persona-note">{note}</div>}
       </div>

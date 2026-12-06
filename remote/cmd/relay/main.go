@@ -426,6 +426,15 @@ func newHandler(cfg *Config, h *hub) http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]string{"token": issueToken(cfg.Secret, id, now.Unix()), "deviceId": id})
 	})
 	mux.HandleFunc("/remote/health", func(w http.ResponseWriter, r *http.Request) {
+		// 桌面端 WebView 会直接 fetch 这个接口，需要 CORS；响应不含任何凭据。
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(h.health())
 	})
