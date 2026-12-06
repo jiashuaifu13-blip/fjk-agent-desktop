@@ -187,8 +187,16 @@ export class GatewayChatAdapter {
         } else if (data?.phase === 'error') {
           onApprovalWait?.(false)
           cleanup()
+
+          // 保留网关给的失败原因（billing / auth / rate_limit 等），
+          // 否则上层只能看到 "agent run failed"，会被误读成网关故障。
+          const detail = data as
+            | { message?: string; error?: string; reason?: string; code?: string }
+            | undefined
+          const reason =
+            detail?.message ?? detail?.error ?? detail?.reason ?? detail?.code ?? ''
           rejectRun(
-            new Error('agent run failed')
+            new Error(reason ? `agent run failed: ${reason}` : 'agent run failed')
           )
         }
       }

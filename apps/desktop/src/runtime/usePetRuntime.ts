@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { classifyChatError } from '../chat/chatError'
 import type { RefObject } from 'react'
 import { PetDataLoader } from '../pet/PetDataLoader.js'
 import { AnimationLibrary } from '../pet/AnimationLibrary.js'
@@ -1962,13 +1963,13 @@ export function usePetRuntime(
           err,
         )
 
+        const classified = classifyChatError(err)
+
         appendRuntimeLog(
           'error',
           'chat',
-          'Chat request failed',
-          err instanceof Error
-            ? err.message
-            : String(err),
+          classified.title,
+          classified.detail,
         )
       }
 
