@@ -598,9 +598,38 @@ ROUND_REMOTE-BRAIN-MCP（2026-12-06 晚，项目 Agent → 本地 Claude Code �
   新纪律：未经允许不再发起付费模型调用；验证工具注册优先用 `mcp doctor` / 本地源码，而不是盲发 chat.send。
 - 网关：18789 在线（PID 30236），未因本次改动重启。
 
+ROUND_REMOTE-BRAIN-MCP-E2E（2026-12-06 晚，端到端打通：Agent → claude_code → 本地 Claude Code）:
+- 结论：链路已打通并实测成功，不再是「未验证」。工具调用耗时 **36.7 s**（1796558252887 → 1796558289600 ms），
+  `isError: false`；Claude Code 真读到了文件（返回 15 个文件的真实字节数），Agent 按约定用三句话转述。
+- 两个根因（免费定位，不是「MCP 没注册」）：
+  · R1 spawn 失败：`@steipete/claude-code-mcp` 用 `spawn(cmd,{shell:false})`，默认命令名 `claude`；
+    Windows 只有 `claude.cmd/.ps1` 与无扩展 `claude`（sh 脚本）→ `spawn('claude')`=ENOENT、`spawn('claude.cmd')`=EINVAL（node 直接复现）。
+  · R2 CLI 未登录：网关进程早于用户级环境变量，子进程拿不到 `CLAUDE_CONFIG_DIR`，CLI 读不到
+    `D:\ClaudeData\settings.json` → `Not logged in · Please run /login`（exit 1）。免费 A/B 证据：同一 exe
+    带 `CLAUDE_CONFIG_DIR=D:\ClaudeData` 时 `config list` exit 0，去掉即 exit 1 且同一句报错。
+- 修复（两处配置，无代码改动）：
+  · `D:\ClaudeData\settings.json`：三个 `ANTHROPIC_DEFAULT_*_MODEL` 去掉 `[1M]` 后缀（备份 `.bak-20261206-175551`，766→757 B，JSON 校验通过）。
+  · `~/.openclaw/openclaw.json` → `mcp.servers.claude-code-mcp.env` 增加
+    `CLAUDE_CLI_NAME=D:\ClaudeCode\node_modules\@anthropic-ai\claude-code\bin\claude.exe`（原生 exe v2.1.218，免 shell）与
+    `CLAUDE_CONFIG_DIR=D:\ClaudeData`；一律 `[IO.File]`+UTF8 无 BOM 编辑，改后校验「付家康」仍在、JSON 可解析；
+    热重载生效（日志 `config hot reload applied (...env.CLAUDE_CLI_NAME)` / `(...env.CLAUDE_CONFIG_DIR)`），**网关未重启**。
+    备份：`openclaw.json.bak-cliname-20261206-180322`、`openclaw.json.bak-cfgdir-20261206-195659`。
+- 两次尝试：18:04 那次已到达网关并真调了工具（Agent 先 `catalog.search` 找到 `MCP.claudeCodeMcp.claudeCode`，
+  MCP 源 17 工具 / 总目录 77），命中 R2 登录错误；19:57 同会话重试，19:58:09 成功。
+- 新增安全事实（待用户决策）：`dist/server.js:243` 硬编码 `--dangerously-skip-permissions`，且 inputSchema 只有
+  `prompt`/`workFolder`、**没有 permissionMode** → AGENTS.md 的「默认 plan、禁 bypass」在工具层无法执行，
+  目前只能靠 prompt 写死「只读」+ workFolder 限界。
+- 费用：agent 侧两次合计 ≈ **0.0039 USD**（run1 0.00339 / run2 0.00053，deepseek-flash）；CLI 侧失败那次 0 token、成功那次 1 次调用。
+- 现场：测试会话 `agent:main:dashboard:4b15bc9b…`；临时目录 `.tmp/e2e-workdir`（ui 副本 15 文件）；
+  `.tmp/gw-token.txt`、`.tmp/probe-full.mjs`（探针 dump 放宽到 200k）均为 gitignore 内临时件。
+
 STAGE_REMAINING（此阶段还差什么，按依赖排序）:
-1. **真实端到端验证**（需 1 次付费对话）：手机/桌面发指令 → Agent 调 `claude_code` → 结果回到会话并同步到手机。
-2. 修 settings.json 里三个 `[1M]` 别名（1 行配置，防 404）。
+1. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
+   手机端入口的中继回传未单独验证（同一 Agent 会话，只差中继一段）。
+2. ✅ 已完成：`D:\ClaudeData\settings.json` 三个 `[1M]` 别名已改成 `deepseek-v4.1-flash`。
+2b. **`--dangerously-skip-permissions` 硬编码**（安全，优先级新升）：`@steipete/claude-code-mcp` 工具层没有
+   permissionMode，等于每次都全权限；要「plan/只读」必须给该 server 打补丁（去掉 flag、改传 `--permission-mode plan`）
+   或换自研包装。当前缓解：prompt 显式只读 + workFolder 限定在 `.tmp` 或项目内。
 3. 长任务语义：steipete 是同步阻塞，一次 15 分钟任务会卡住整个会话 →
    需自研 task 包装（task id / status / cancel + 超时杀进程），或换可轮询方案。
 4. 成本与时长上限（token/时间预算、单并发、超时强杀）+ worktree 隔离（现在直接写主工作树）。
