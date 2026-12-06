@@ -74,8 +74,22 @@ const ARGS_TEMPLATE = process.env.FJK_TASK_ARGS_JSON
   : null
 
 const TAIL_LIMIT = 8000
+const WAIT_LIMIT_SECONDS = 120
 const tasks = new Map()
+const waiters = new Map()
 let activeTaskId = null
+
+function notifyWaiters(task) {
+  const set = waiters.get(task.id)
+  if (!set) return
+  for (const resolve of set) resolve()
+  set.clear()
+}
+
+function oneLine(text, max = 70) {
+  const flat = String(text).replace(/\s+/g, ' ').trim()
+  return flat.length > max ? flat.slice(0, max) + '…' : flat
+}
 
 function log(...args) {
   console.error('[fjk-task]', ...args)
@@ -92,6 +106,40 @@ function estimateUsd(usage) {
     (usage.cacheReadTokens / 1e6) * PRICE.cacheRead +
     (usage.cacheWriteTokens / 1e6) * PRICE.cacheWrite
   )
+}
+
+function formatDuration(ms) {
+  const total = Math.max(0, Math.round(ms / 1000))
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  return minutes > 0 ? `${minutes}m${String(seconds).padStart(2, '0')}s` : `${seconds}s`
+}
+
+function progressLine(task) {
+  const elapsed = formatDuration((task.endedAt ? task.endedAtMs : Date.now()) - task.startedAtMs)
+  const usd = estimateUsd(task.usage).toFixed(4)
+  const turns = task.numTurns ? ` · ${task.numTurns} 轮` : ''
+  const branch = task.worktree ? ` · ${task.worktree.branch}` : ''
+  if (task.status === 'running') {
+    const lastText = task.tail
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith('[tool]'))
+      .pop()
+    const lastTool = [...task.tail.matchAll(/\[tool\] (\S+)/g)].pop()
+    const doing = lastText ? `最近: ${oneLine(lastText, 60)}` : lastTool ? `正在跑 ${lastTool[1]}` : '正在启动'
+    return `⏳ 运行中 ${elapsed}${turns} · ≈$${usd}${branch} · ${doing}`
+  }
+  if (task.status === 'completed') {
+    const conclusion = task.tail
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith('[tool]') && !line.startsWith('[budget]'))
+      .pop()
+    const summary = conclusion ? ` · 结论: ${oneLine(conclusion, 90)}` : ''
+    return `✅ 完成 ${elapsed}${turns} · ≈$${usd}${branch}${summary}`
+  }
+  return `❌ 失败(${task.reason ?? 'unknown'}) ${elapsed}${turns} · ≈$${usd}${branch}`
 }
 
 function taskView(task) {
@@ -113,6 +161,7 @@ function taskView(task) {
     signal: task.signal,
     reason: task.reason ?? null,
     usage: { ...task.usage, estimatedUsd: Number(estimated.toFixed(6)) },
+    progressLine: progressLine(task),
     reportedCostUsd: task.reportedCostUsd,
     numTurns: task.numTurns,
     bytesOut: task.bytesOut,
@@ -235,6 +284,7 @@ function finish(task, code, signal) {
   task.endedAtMs = Date.now()
   if (task.timer) clearTimeout(task.timer)
   if (activeTaskId === task.id) activeTaskId = null
+  notifyWaiters(task)
   log(
     `task ${task.id} ${task.status} code=${code} turns=${task.numTurns ?? '?'} ` +
       `usd≈${estimateUsd(task.usage).toFixed(4)}`,
@@ -406,7 +456,12 @@ function startTask(args) {
   }
 
   log(`task ${id} started pid=${child.pid} mode=${mode} isolation=${isolation} cwd=${cwd}`)
-  return taskView(task)
+  return {
+    ...taskView(task),
+    nextStep:
+      '进度可见性：本任务在后台跑。现在调用 task_wait(taskId) 拿一行 progressLine 并原样回复用户，' +
+      '然后继续 task_wait，直到 status 不是 running；进度行不是最终答复。',
+  }
 }
 
 function getTask(taskId) {
@@ -415,10 +470,57 @@ function getTask(taskId) {
   return task
 }
 
-function statusTask(args) {
+function awaitTask(task, waitSeconds) {
+  if (!(waitSeconds > 0) || task.status !== 'running') return Promise.resolve()
+  return new Promise((resolve) => {
+    const set = waiters.get(task.id) ?? new Set()
+    const done = () => {
+      clearTimeout(timer)
+      set.delete(done)
+      resolve()
+    }
+    const timer = setTimeout(done, waitSeconds * 1000)
+    set.add(done)
+    waiters.set(task.id, set)
+  })
+}
+
+async function statusTask(args) {
   const taskId = typeof args?.taskId === 'string' ? args.taskId : ''
   if (!taskId) throw new Error('taskId is required')
-  return taskView(getTask(taskId))
+  const task = getTask(taskId)
+  const requested = Number(args?.waitSeconds ?? 60)
+  const waitSeconds =
+    Number.isFinite(requested) && requested >= 0 ? Math.min(Math.round(requested), WAIT_LIMIT_SECONDS) : 60
+
+  await awaitTask(task, waitSeconds)
+  return {
+    ...taskView(task),
+    nextStep:
+      task.status === 'running'
+        ? '还在跑：把 progressLine 原样回一行给用户，然后立刻再调用 task_status（它会继续等），不要结束回合。'
+        : '已结束：把 progressLine 回给用户并总结结果；有 worktree 时按需 task_cleanup。',
+  }
+}
+
+async function waitTask(args) {
+  const taskId = typeof args?.taskId === 'string' ? args.taskId : ''
+  if (!taskId) throw new Error('taskId is required')
+  const task = getTask(taskId)
+  const requested = Number(args?.waitSeconds ?? 110)
+  const waitSeconds =
+    Number.isFinite(requested) && requested > 0
+      ? Math.min(Math.round(requested), WAIT_LIMIT_SECONDS)
+      : 110
+
+  await awaitTask(task, waitSeconds)
+  return {
+    ...taskView(task),
+    nextStep:
+      task.status === 'running'
+        ? '还在跑：把 progressLine 原样回一行给用户，然后继续调用 task_wait。'
+        : '已结束：把 progressLine 回给用户，总结结果；若有 worktree，按需 task_cleanup。',
+  }
 }
 
 function cancelTask(args) {
@@ -515,10 +617,29 @@ const TOOLS = [
   {
     name: 'task_status',
     description:
-      'Status, elapsed time, exit code, token usage, estimated USD, worktree branch and the tail of output.',
+      'Status + one-line progressLine + tail. By default it long-polls up to 60s (max 120): it returns as soon as the task ends. Pass waitSeconds:0 for an instant snapshot.',
     inputSchema: {
       type: 'object',
-      properties: { taskId: { type: 'string' } },
+      properties: {
+        taskId: { type: 'string' },
+        waitSeconds: {
+          type: 'number',
+          description: 'Block up to this many seconds (max 120) waiting for the task to end.',
+        },
+      },
+      required: ['taskId'],
+    },
+  },
+  {
+    name: 'task_wait',
+    description:
+      'Long-poll a task until it finishes or the wait expires (default 110s, max 120). Returns the one-line progressLine; call again until status is not running. Use this to keep the user informed while a long job runs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string' },
+        waitSeconds: { type: 'number', description: 'Max seconds to block; default 110, max 120.' },
+      },
       required: ['taskId'],
     },
   },
@@ -559,13 +680,14 @@ function fail(id, code, message) {
   send({ jsonrpc: '2.0', id, error: { code, message } })
 }
 
-function handleToolCall(id, params) {
+async function handleToolCall(id, params) {
   const name = params?.name
   const args = params?.arguments ?? {}
   try {
     let payload
     if (name === 'task_start') payload = startTask(args)
-    else if (name === 'task_status') payload = statusTask(args)
+    else if (name === 'task_status') payload = await statusTask(args)
+    else if (name === 'task_wait') payload = await waitTask(args)
     else if (name === 'task_cancel') payload = cancelTask(args)
     else if (name === 'task_cleanup') payload = cleanupTask(args)
     else if (name === 'task_list') payload = listTasks()

@@ -105,7 +105,7 @@ async function main() {
   check('initialize 返回 serverInfo', init.result?.serverInfo?.name === 'fjk-task', init.result)
   const tools = await request('tools/list', {})
   const names = (tools.result?.tools ?? []).map((t) => t.name)
-  check('5 个工具（含 task_cleanup）', names.length === 5 && names.includes('task_cleanup'), names)
+  check('6 个工具（含 task_wait / task_cleanup）', names.length === 6 && names.includes('task_wait') && names.includes('task_cleanup'), names)
 
   console.log('== 2. isolation=none：start 立即返回 ==')
   const t0 = Date.now()
@@ -244,6 +244,51 @@ async function main() {
   check('原因 budget_exceeded', over.reason === 'budget_exceeded', over.reason)
   check('估算金额已记录', over.usage.estimatedUsd > 0.01, over.usage)
   s3.child.kill()
+
+  console.log('== 11. 长轮询 + progressLine ==')
+  const s4 = startServer({
+    FJK_TASK_CMD: process.execPath,
+    FJK_TASK_ARGS_JSON: JSON.stringify(['-e', "console.log('lp-start');setTimeout(()=>console.log('lp-done'),4000)"]),
+    FJK_TASK_ISOLATION: 'none',
+  })
+  const lp = payloadOf(
+    await s4.request('tools/call', {
+      name: 'task_start',
+      arguments: { prompt: 'longpoll', workFolder: WORK, timeoutSeconds: 60 },
+    }),
+  )
+  check('running 的 progressLine 带 ⏳', String(lp.progressLine).startsWith('⏳'), lp.progressLine)
+  const waitStart = Date.now()
+  const waited = payloadOf(
+    await s4.request('tools/call', {
+      name: 'task_status',
+      arguments: { taskId: lp.taskId, waitSeconds: 30 },
+    }),
+  )
+  const waitedMs = Date.now() - waitStart
+  check('长轮询在任务结束时立即返回', waited.status === 'completed' && waitedMs < 9000, {
+    status: waited.status,
+    waitedMs,
+  })
+  check('completed 的 progressLine 带 ✅', String(waited.progressLine).startsWith('✅'), waited.progressLine)
+
+  const started2 = payloadOf(
+    await s4.request('tools/call', {
+      name: 'task_start',
+      arguments: { prompt: 'wait-tool', workFolder: WORK, timeoutSeconds: 60 },
+    }),
+  )
+  check('task_start 返回 nextStep 提示', String(started2.nextStep).includes('task_wait'), started2.nextStep)
+  const waitStart2 = Date.now()
+  const w = payloadOf(
+    await s4.request('tools/call', { name: 'task_wait', arguments: { taskId: started2.taskId } }),
+  )
+  check('task_wait 阻塞到结束', w.status === 'completed' && Date.now() - waitStart2 < 9000, {
+    status: w.status,
+    ms: Date.now() - waitStart2,
+  })
+  check('task_wait 返回 nextStep=已结束', String(w.nextStep).includes('已结束'), w.nextStep)
+  s4.child.kill()
 
   console.log('')
   console.log(failures === 0 ? 'ALL PASS' : `${failures} CHECK(S) FAILED`)

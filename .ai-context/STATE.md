@@ -673,6 +673,28 @@ ROUND_FJK-TASK-ISOLATION（2026-12-06 晚，试点三：worktree 隔离 + 预算
   `FJK_TASK_BUDGET_USD=0.20`、`FJK_TASK_MAX_TURNS=40`（热重载，`mcp doctor` 三项 ok，网关未重启）。
 - 规则同步：`~/.openclaw/workspace/AGENTS.md` 的 fjk-task 段已改为「默认 worktree、预算 $0.20、cleanup 语义」。
 
+ROUND_FJK-TASK-PROGRESS（2026-12-06 晚，远程协作第三步：把任务进度送到会话里）:
+- 出发点：网关没有「不触发新回合就往会话写系统消息」的 RPC（查过 method 表），所以进度只能走
+  会话里已有的流式文本——手机端订阅的是同一条 `session.message` 流，改这里手机就能看到，不用改 Android。
+- 服务端（`tools/fjk-task-mcp/server.mjs`）：
+  · `task_status` 改成**默认长轮询 60 s**（`waitSeconds:0` 即时；上限 120），任务结束立刻返回；
+  · 新增 `task_wait`（默认 110 s），语义更明确；
+  · 每次返回带 **`progressLine`**：`⏳ 运行中 2m10s · 3 轮 · ≈$0.006 · fjk/task/xxx · 正在跑 Bash`
+    / `✅ 完成 26s · 3 轮 · ≈$0.006 · fjk/task/xxx · 结论: …`（终态带结论摘要，前 90 字）；
+  · `task_start` 返回 `nextStep`，告诉模型「回完进度要继续等，进度行不是最终答复」。
+- Agent 规则（`~/.openclaw/workspace/AGENTS.md`）：拿到 `progressLine` **原样回一行**给用户，
+  然后继续 `task_status`/`task_wait` 直到终态——因为用户可能只看手机。
+- 自测（假 CLI，免费）：26 项全 PASS，含 `task_wait` 阻塞到结束、`nextStep` 文案、progressLine 前缀。
+- 真机实测（21:18 起，经网关会话）：transcript 里依次出现
+  `⏳ 运行中 0s … 正在启动` → 17 s 后 `✅ 完成 17s · 2 轮 · ≈$0.0082 · fjk/task/…`，任务同时产出结论。
+- 踩到并记录的坑：
+  · 模型有时「回一行进度就结束回合」，不再继续轮询 → 因此把**结论摘要塞进 progressLine**，
+    即使模型停手，手机也能看到结果；
+  · 工具目录有刷新延迟：新加的 `task_wait` 在那一轮不可见（模型仍用 `task_status`），所以两条路都保留；
+  · **热重载会重启 MCP 实例，正在跑的任务随内存态一起丢**（本轮真的踩到：reload 后 `unknown taskId`）→
+    任务状态需要落盘成文件才能跨 reload 存活（下一步）。
+- 未验证：Android 真机（当前无设备连接）；手机经中继的回传链路本轮未单独验。
+
 STAGE_REMAINING（此阶段还差什么，按依赖排序）:
 1. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
    手机端入口的中继回传未单独验证（同一 Agent 会话，只差中继一段）。
@@ -683,6 +705,7 @@ STAGE_REMAINING（此阶段还差什么，按依赖排序）:
    真机 14.0 s 跑通。
 4. ✅ 已完成（2026-12-06 20:23）：worktree 隔离（默认）+ 预算（$0.20 实时估算、超限即杀）+ `--max-turns 40` + 超时 900 s。
    **仍缺**：预算单价需按网关真实账单校准；手机端看不到任务进度/分支信息。
-5. 手机端任务进度可见（现在只有最终文本，看不到「工人正在干什么」）。
+5. 🟡 部分完成（2026-12-06 21:20）：任务进度以 `progressLine` 形式回到会话（手机订阅同一条消息流即可见）；
+   **还缺**：Android 真机验证、独立进度卡片（现在只有一行文本）、任务状态落盘（跨 reload 存活）。
 6. （可选）DSH 凭证注入，作为第二个工人/备选。
 7. 更早遗留：中继生产部署授权项（Header token 真机验证、nginx 日志脱敏）、桌宠 Batch 2B（用户已后置）。
