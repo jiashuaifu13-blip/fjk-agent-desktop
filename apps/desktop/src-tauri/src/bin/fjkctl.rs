@@ -786,6 +786,41 @@ fn press_combo(combo: &str) -> Result<(), String> {
 }
 
 fn launch(path: &str) -> Result<(), String> {
+    let lower = path.to_ascii_lowercase();
+    let is_shortcut = lower.ends_with(".lnk") || lower.ends_with(".url");
+
+    // .lnk / .url 不是可执行文件，直接 Command::new 会得到 os error 193
+    // （"%1 不是有效的 Win32 应用程序"）。改用 ShellExecuteW("open") 让系统解析快捷方式。
+    if is_shortcut {
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+
+        if result.0 as isize <= 32 {
+            return Err(format!(
+                "启动快捷方式失败（code {}）：{path}",
+                result.0 as isize
+            ));
+        }
+
+        out_json(&format!(
+            "{{\"ok\":true,\"action\":\"launch\",\"path\":\"{}\",\"pid\":null,\"via\":\"shell\"}}",
+            path.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+
+        return Ok(());
+    }
+
     let child = Command::new(path)
         .spawn()
         .map_err(|error| format!("启动失败：{error}"))?;
