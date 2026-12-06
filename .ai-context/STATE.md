@@ -623,16 +623,41 @@ ROUND_REMOTE-BRAIN-MCP-E2E（2026-12-06 晚，端到端打通：Agent → claude
 - 现场：测试会话 `agent:main:dashboard:4b15bc9b…`；临时目录 `.tmp/e2e-workdir`（ui 副本 15 文件）；
   `.tmp/gw-token.txt`、`.tmp/probe-full.mjs`（探针 dump 放宽到 200k）均为 gitignore 内临时件。
 
+ROUND_FJK-TASK（2026-12-06 晚，试点二：去掉全权限 + 自研异步任务语义）:
+- 用户定顺序：先给 MCP server 打补丁，再做长任务包装。两项均已落地并实测。
+- ① 补丁（`00aa515` + `tools/patch-claude-code-mcp.mjs`）：
+  · `@steipete/claude-code-mcp/dist/server.js` 里 `['--dangerously-skip-permissions','-p',prompt]`
+    改成 `['--permission-mode', process.env.CLAUDE_PERMISSION_MODE || 'plan','-p',prompt]`（原文件备份 `.bak-skip-perm-*`）。
+  · 脚本幂等、带 `--check`、改后 `node --check`，npm 重装后可重跑；锚点不匹配会拒绝执行。
+  · 生效方式：`openclaw.json` → `mcp.servers.claude-code-mcp.env.CLAUDE_PERMISSION_MODE=plan`（热重载，网关未重启）。
+  · 实测（直接调 CLI，省一轮 agent 费用）：`--permission-mode plan -p "创建 plan-test.txt"` → 19.7 s，
+    只输出计划（写到 `D:\ClaudeData\plans\*.md`），**目标文件未创建**（`file_exists=False`）→ plan 模式确实拦住写入。
+- ② 自研任务层（`327127c`，`tools/fjk-task-mcp/`）：
+  · 零依赖 MCP server（stdio JSON-RPC 手写），4 个工具：`task_start` / `task_status` / `task_cancel` / `task_list`。
+  · 语义：启动即返回 taskId（后台跑）；单并发，第二个任务直接 `TASK_BUSY`；默认超时 900 s（上限 3600），
+    到点 `taskkill /T /F` 杀进程树；`workFolder` 必须绝对存在且落在 `FJK_TASK_ALLOWED_ROOTS` 内；
+    每任务日志落 `%APPDATA%\com.fjk.agent\tasks\<id>.log`，`task_status` 返回状态/耗时/退出码/输出尾巴（后 8 KB）。
+  · 自测 `tools/fjk-task-mcp/test-client.mjs`（用 node 当假 CLI，免费）：8 组 15 项全 PASS——
+    协议/工具清单、start 立即返回、plan 默认、TASK_BUSY、运行中可见尾巴、completed、白名单拒绝、
+    cancel 杀进程树、超时自动杀并记 `reason=timeout`。
+  · 注册：`openclaw.json` → `mcp.servers.fjk-task`（node 直跑，env 带 `CLAUDE_CONFIG_DIR`、`FJK_TASK_CMD`、
+    `FJK_TASK_ALLOWED_ROOTS=D:\pet-desp`、`FJK_TASK_TIMEOUT_SECONDS=900`、`FJK_TASK_PERMISSION_MODE=plan`）；
+    `openclaw mcp doctor` = basic-memory ok / claude-code-mcp ok / fjk-task ok；热重载生效。
+  · 真机实测（20:09 起，经网关直连会话）：Agent 调 `fjk-task__task_start` → 两次 `task_status` 轮询 →
+    **14.0 s 完成（exit 0），15 个 .kt 文件，只读**；Agent 用两句话回报状态/耗时/文件数。
+- 现在的形态：短任务走 `claude_code`（同步、省心），长任务走 `fjk-task`（可查、可停、有超时）。
+- 待办：把这条分工写进 `~/.openclaw/workspace/AGENTS.md`（本轮已加，见该文件「外部 AI 工人」节）；
+  手机端还看不到任务进度（只有最终文本）。
+
 STAGE_REMAINING（此阶段还差什么，按依赖排序）:
 1. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
    手机端入口的中继回传未单独验证（同一 Agent 会话，只差中继一段）。
 2. ✅ 已完成：`D:\ClaudeData\settings.json` 三个 `[1M]` 别名已改成 `deepseek-v4.1-flash`。
-2b. **`--dangerously-skip-permissions` 硬编码**（安全，优先级新升）：`@steipete/claude-code-mcp` 工具层没有
-   permissionMode，等于每次都全权限；要「plan/只读」必须给该 server 打补丁（去掉 flag、改传 `--permission-mode plan`）
-   或换自研包装。当前缓解：prompt 显式只读 + workFolder 限定在 `.tmp` 或项目内。
-3. 长任务语义：steipete 是同步阻塞，一次 15 分钟任务会卡住整个会话 →
-   需自研 task 包装（task id / status / cancel + 超时杀进程），或换可轮询方案。
-4. 成本与时长上限（token/时间预算、单并发、超时强杀）+ worktree 隔离（现在直接写主工作树）。
+2b. ✅ 已完成（`00aa515`）：patch 脚本去掉 `--dangerously-skip-permissions`，改 `--permission-mode`（默认 plan），
+   已用 plan 模式实测「要求建文件 → 文件未创建」。
+3. ✅ 已完成（`327127c`）：`fjk-task` MCP 提供 task id / status / cancel + 超时杀进程树，单并发、workFolder 白名单；
+   真机 14.0 s 跑通。
+4. 成本与时长上限：已有单并发 + 超时（默认 900 s）；**仍缺** token/金额预算与 worktree 隔离（现在直接写主工作树）。
 5. 手机端任务进度可见（现在只有最终文本，看不到「工人正在干什么」）。
 6. （可选）DSH 凭证注入，作为第二个工人/备选。
 7. 更早遗留：中继生产部署授权项（Header token 真机验证、nginx 日志脱敏）、桌宠 Batch 2B（用户已后置）。
