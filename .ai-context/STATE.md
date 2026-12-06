@@ -1,9 +1,10 @@
 # STATE（动态，状态变化时更新）
 
-STATE_ID: 20261122-1830
-HEAD_AT_SYNC: 83d0b1b
-UPDATED: 2026-11-22T18:30+08:00
-TASK: 桌宠阶段已落地（Blog 实现移植 + 18 动作 + 角色卡/情绪/关系记忆/气泡 + 映射 v2）；等 GUI 终验与下一步（动作包扩充/主动互动）
+STATE_ID: 20261206-1755
+HEAD_AT_SYNC: 490056b
+UPDATED: 2026-12-06T17:55+08:00
+TASK: 手机端 UI 改造 Batch 1/2A 已落地；当前主线「项目 Agent 作中枢 → 派工给本地 Claude Code」，
+      MCP 已注册可探活但端到端未验证（详见 ROUND_REMOTE-BRAIN-MCP）
 
 DONE:
 - P1-001 Gateway 通道（Rust）
@@ -551,3 +552,58 @@ ROUND_REMOTE-UI-START（2026-12-06，手机端 UI 改造阶段启动）:
   ④范围（只 4 界面/含桌宠页）。
 - 协作方式：按恢复卡回到网页 AI 主笔 + 本地助手落地；网页 AI 出设计规格与代码，
   本地助手落地并做兼容调整、构建、真机验收。
+
+ROUND_ANDROID-UI-BATCH1-2A（2026-12-06 白天，已提交，用户已确认）:
+- Batch 1（`589b429`）：自建设计系统 FjkTheme/FjkTokens（樱花奶油 light + 夜樱 dark 双主题），
+  得意黑（标题）+ 霞鹜文楷（正文）双字体（+14.26MB，APK 23.92MB），
+  组件：FjkBrandHeader / FjkStatusPill / FjkEmptyState / FjkSessionRow / FjkMessageBubble /
+  FjkNoticeBar / FjkApprovalCard / FjkPressButton；四个界面全部改用新组件，函数签名未变。
+- Batch 2A（`ccce4a6`）：动效与细节——FjkMessageEntrance（按 ChatLine.identity 记忆入场）、
+  FjkPageEntrance、FjkSessionSkeleton、Motion/Skeleton token、ChatScreen 历史加载抑制 + imePadding。
+- 字体走 gh-proxy.com 下载（GitHub 直连 52/28 失败），OFL 许可证存 assets/licenses。
+- 设计规格：`docs/android-ui.md`、`docs/android-ui-motion.md`。桌宠页（Batch 2B）按用户要求**后置**，
+  用户原话「先不做桌宠下一步要对项目的实际功能性进行开发」。
+- 另两条已提交：`f81f100` 探针 --events/--params-file/--bearer；`b3f86c3` fjkctl launch 支持 .lnk/.url；
+  `490056b` 桌面端对手机/其它客户端发起的对话做实时同步（600ms 节流的 chat.history + replaceMessages）。
+
+ROUND_REMOTE-BRAIN-MCP（2026-12-06 晚，项目 Agent → 本地 Claude Code 工人）:
+- 目标（用户定）：项目 Agent 当中枢大脑，用户从手机下指令，由它调度本机 Claude Code 干活，实现远程协作。
+  （此前的「外部 AI 工人桌面卡片」方向已被用户否决并回滚。）
+- 已落地：
+  · 全局装 `@steipete/claude-code-mcp` v1.10.12（`%APPDATA%\npm\node_modules\@steipete\claude-code-mcp`），
+    工具名 `claude_code`（`dist/server.js:121`），**单次同步调用**，无 task id / status / cancel。
+  · 注册进 `~/.openclaw/openclaw.json` → `mcp.servers.claude-code-mcp`（node 直跑 dist/server.js，
+    connectionTimeoutMs=120000，requestTimeoutMs=900000，env CLAUDE_CLI_TIMEOUT_SECONDS=900），
+    与 basic-memory 并存；`mcp.sessionIdleTtlMs=3600000` 未变。改动前备份 `openclaw.json.bak-mcp-20261206-171216`。
+    编辑一律用 `[IO.File]::ReadAllText/WriteAllText` + UTF8(no BOM)（历史教训：Get-Content -Raw 会把中文路径写成乱码）。
+  · 热重载 17:12:18 生效（日志 gateway/reload applied (mcp.servers.claude-code-mcp)）；
+    `openclaw mcp doctor` = basic-memory: ok / claude-code-mcp: ok（17:21:29）。
+  · 规则写进 `~/.openclaw/workspace/AGENTS.md`「外部 AI 工人（Claude Code）」：workFolder 限项目内、
+    默认 permissionMode=plan、禁 bypassPermissions、复用 sessionId、只回报结论不回报原始日志。
+- Claude Code 侧（`D:\ClaudeData\settings.json`，ANTHROPIC_BASE_URL=`https://vvvvvip.tststs.shop/`）踩坑记录：
+  · `claude-haiku-5-5` → 503「No available channel for model … under group svip」；
+  · `claude-haiku-4-5` → 403 Failed to authenticate；
+  · `claude-opus-4-8[1m]` → 404 not exist。**根因：`[1M]` 后缀不存在**，该 relay `/v1/models` 只有 `deepseek-v4.1-flash`。
+  · 成功一次：`claude -p … --model deepseek-v4.1-flash`，4.7s，exit 0，输出 PONG，usage in=21952 / out=3。
+  · **遗留坑（未修）**：settings.json 的 ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL 仍是 `deepseek-v4.1-flash[1M]`（无效）。
+    MCP 服务器不传 --model 时走 ANTHROPIC_MODEL（有效），但任何走 haiku 别名的内部调用仍会 404 → 建议改成 `deepseek-v4.1-flash`。
+- **端到端未验证（重要）**：17:22 那条测试消息根本没到网关——今日日志最后一条 `chat.send` 是 15:00:15（本地时间），
+  17:2x 无任何 chat.send / agent 记录，也没有 claude 子进程、没有 MCP node 进程。
+  结论：MCP 通路从没被真正测过，状态是「未验证」而不是「坏了」。
+- 事故（我造成，已处置）：17:4x 发现孤儿 `claude.exe` pid 36204（16:35:40 启动，`--settings …claude_tokenshop-*.json`，
+  子进程 `cmd /c codegraph serve --mcp`），在费用告警下执行 `taskkill /PID 36204 /T /F`。
+  证据：16:09:34 之后无 Claude 会话记录，该进程未产出会话文件，也不是我 `-p` 测试起的。当前无 claude 进程残留。
+- DSH 作第二工人未通：`dsh headless` 报 `MISSING_CREDENTIAL: llm-deepseek: no API key for provider route "deepseek-official"`（待注入 key）。
+- 费用口径：本次仅 1 次成功调用（~22k 输入 tokens），4 次失败尝试 0 tokens。
+  新纪律：未经允许不再发起付费模型调用；验证工具注册优先用 `mcp doctor` / 本地源码，而不是盲发 chat.send。
+- 网关：18789 在线（PID 30236），未因本次改动重启。
+
+STAGE_REMAINING（此阶段还差什么，按依赖排序）:
+1. **真实端到端验证**（需 1 次付费对话）：手机/桌面发指令 → Agent 调 `claude_code` → 结果回到会话并同步到手机。
+2. 修 settings.json 里三个 `[1M]` 别名（1 行配置，防 404）。
+3. 长任务语义：steipete 是同步阻塞，一次 15 分钟任务会卡住整个会话 →
+   需自研 task 包装（task id / status / cancel + 超时杀进程），或换可轮询方案。
+4. 成本与时长上限（token/时间预算、单并发、超时强杀）+ worktree 隔离（现在直接写主工作树）。
+5. 手机端任务进度可见（现在只有最终文本，看不到「工人正在干什么」）。
+6. （可选）DSH 凭证注入，作为第二个工人/备选。
+7. 更早遗留：中继生产部署授权项（Header token 真机验证、nginx 日志脱敏）、桌宠 Batch 2B（用户已后置）。
