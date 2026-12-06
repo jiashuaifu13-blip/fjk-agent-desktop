@@ -290,6 +290,68 @@ async function main() {
   check('task_wait 返回 nextStep=已结束', String(w.nextStep).includes('已结束'), w.nextStep)
   s4.child.kill()
 
+  console.log('== 12. 状态落盘：实例重启后仍可查 ==')
+  const s5 = startServer({
+    FJK_TASK_CMD: process.execPath,
+    FJK_TASK_ARGS_JSON: JSON.stringify(printCwd),
+    FJK_TASK_ISOLATION: 'none',
+  })
+  const p1 = payloadOf(
+    await s5.request('tools/call', {
+      name: 'task_start',
+      arguments: { prompt: 'persist-1', workFolder: WORK, timeoutSeconds: 30 },
+    }),
+  )
+  await sleep(2600)
+  const before = payloadOf(
+    await s5.request('tools/call', { name: 'task_status', arguments: { taskId: p1.taskId, waitSeconds: 0 } }),
+  )
+  const statePath = path.join(LOGS, `${p1.taskId}.json`)
+  check('状态文件已落盘', fs.existsSync(statePath), statePath)
+  check('落盘状态与内存一致', JSON.parse(fs.readFileSync(statePath, 'utf8')).status === before.status, before.status)
+
+  s5.child.kill('SIGKILL')
+  await sleep(700)
+  const s6 = startServer({
+    FJK_TASK_CMD: process.execPath,
+    FJK_TASK_ARGS_JSON: JSON.stringify(printCwd),
+    FJK_TASK_ISOLATION: 'none',
+  })
+  const after = payloadOf(
+    await s6.request('tools/call', { name: 'task_status', arguments: { taskId: p1.taskId, waitSeconds: 0 } }),
+  )
+  check('新实例能查到旧任务（不再 unknown taskId）', after.status === before.status, {
+    before: before.status,
+    after: after.status,
+  })
+
+  const p2 = payloadOf(
+    await s6.request('tools/call', {
+      name: 'task_start',
+      arguments: { prompt: 'persist-crash', workFolder: WORK, timeoutSeconds: 120, isolation: 'none' },
+    }),
+  )
+  await sleep(800)
+  const crashJson = JSON.parse(fs.readFileSync(path.join(LOGS, `${p2.taskId}.json`), 'utf8'))
+  check('运行中任务带 pid', Number(crashJson.pid) > 0, crashJson.pid)
+  s6.child.kill('SIGKILL')
+  await sleep(700)
+  const s7 = startServer({
+    FJK_TASK_CMD: process.execPath,
+    FJK_TASK_ARGS_JSON: JSON.stringify(printCwd),
+    FJK_TASK_ISOLATION: 'none',
+  })
+  const revived = payloadOf(
+    await s7.request('tools/call', { name: 'task_status', arguments: { taskId: p2.taskId, waitSeconds: 0 } }),
+  )
+  check('崩溃后不再假装 running', revived.status !== 'running', { status: revived.status, reason: revived.reason })
+  try {
+    execFileSync('taskkill', ['/PID', String(crashJson.pid), '/T', '/F'], { stdio: 'ignore' })
+  } catch {
+    /* 可能已退出 */
+  }
+  s7.child.kill()
+
   console.log('')
   console.log(failures === 0 ? 'ALL PASS' : `${failures} CHECK(S) FAILED`)
   process.exit(failures === 0 ? 0 : 1)

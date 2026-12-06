@@ -75,9 +75,173 @@ const ARGS_TEMPLATE = process.env.FJK_TASK_ARGS_JSON
 
 const TAIL_LIMIT = 8000
 const WAIT_LIMIT_SECONDS = 120
+const STATE_VERSION = 1
 const tasks = new Map()
 const waiters = new Map()
 let activeTaskId = null
+
+function stateFile(taskId) {
+  return path.join(LOG_DIR, `${taskId}.json`)
+}
+
+function pidAlive(pid) {
+  if (!pid) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function serializeTask(task) {
+  return {
+    v: STATE_VERSION,
+    id: task.id,
+    status: task.status,
+    permissionMode: task.permissionMode,
+    isolation: task.isolation,
+    workFolder: task.workFolder,
+    worktree: task.worktree ?? null,
+    startedAt: task.startedAt,
+    startedAtMs: task.startedAtMs,
+    endedAt: task.endedAt ?? null,
+    endedAtMs: task.endedAtMs ?? 0,
+    timeoutSeconds: task.timeoutSeconds,
+    budgetUsd: task.budgetUsd,
+    maxTurns: task.maxTurns,
+    exitCode: task.exitCode ?? null,
+    signal: task.signal ?? null,
+    reason: task.reason ?? null,
+    usage: task.usage,
+    reportedCostUsd: task.reportedCostUsd ?? null,
+    numTurns: task.numTurns ?? null,
+    bytesOut: task.bytesOut,
+    bytesErr: task.bytesErr,
+    tail: task.tail,
+    logFile: task.logFile,
+    pid: task.child?.pid ?? task.pid ?? null,
+  }
+}
+
+function persistTask(task) {
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true })
+    const file = stateFile(task.id)
+    const tmp = `${file}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(serializeTask(task)))
+    fs.renameSync(tmp, file)
+  } catch (error) {
+    log('persist failed:', error.message)
+  }
+}
+
+function schedulePersist(task) {
+  if (task.persistTimer) return
+  task.persistTimer = setTimeout(() => {
+    task.persistTimer = null
+    persistTask(task)
+  }, 1000)
+  if (typeof task.persistTimer.unref === 'function') task.persistTimer.unref()
+}
+
+function hydrateTask(raw) {
+  const task = {
+    id: raw.id,
+    status: raw.status,
+    permissionMode: raw.permissionMode,
+    isolation: raw.isolation,
+    workFolder: raw.workFolder,
+    worktree: raw.worktree ?? null,
+    startedAt: raw.startedAt,
+    startedAtMs: raw.startedAtMs,
+    endedAt: raw.endedAt ?? null,
+    endedAtMs: raw.endedAtMs ?? 0,
+    timeoutSeconds: raw.timeoutSeconds,
+    budgetUsd: raw.budgetUsd,
+    maxTurns: raw.maxTurns,
+    exitCode: raw.exitCode ?? null,
+    signal: raw.signal ?? null,
+    reason: raw.reason ?? null,
+    usage: raw.usage ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    reportedCostUsd: raw.reportedCostUsd ?? null,
+    numTurns: raw.numTurns ?? null,
+    bytesOut: raw.bytesOut ?? 0,
+    bytesErr: raw.bytesErr ?? 0,
+    tail: raw.tail ?? '',
+    stdoutBuffer: '',
+    logFile: raw.logFile,
+    child: null,
+    timer: null,
+    persistTimer: null,
+    owned: false,
+    pid: raw.pid ?? null,
+  }
+  // 进程已不在却还标 running：说明上次实例是崩掉/被重启的，记为中断，而不是假装还在跑
+  if (task.status === 'running' && !pidAlive(task.pid)) {
+    task.status = 'failed'
+    task.reason = task.reason ?? 'interrupted'
+    if (!task.endedAt) {
+      task.endedAt = nowIso()
+      task.endedAtMs = Date.now()
+    }
+  }
+  return task
+}
+
+function loadTasks() {
+  try {
+    if (!fs.existsSync(LOG_DIR)) return
+    const files = fs
+      .readdirSync(LOG_DIR)
+      .filter((name) => name.endsWith('.json'))
+      .sort()
+      .slice(-200)
+    for (const name of files) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(LOG_DIR, name), 'utf8'))
+        if (!raw?.id || !raw.startedAtMs) continue
+        tasks.set(raw.id, hydrateTask(raw))
+      } catch {
+        /* 单个文件坏了不影响启动 */
+      }
+    }
+    if (tasks.size > 0) log(`hydrated ${tasks.size} task(s) from ${LOG_DIR}`)
+  } catch (error) {
+    log('load failed:', error.message)
+  }
+}
+
+function refreshFromDisk(task) {
+  if (task.owned) return
+  try {
+    const raw = JSON.parse(fs.readFileSync(stateFile(task.id), 'utf8'))
+    Object.assign(task, {
+      status: raw.status,
+      exitCode: raw.exitCode ?? null,
+      signal: raw.signal ?? null,
+      reason: raw.reason ?? null,
+      usage: raw.usage ?? task.usage,
+      reportedCostUsd: raw.reportedCostUsd ?? null,
+      numTurns: raw.numTurns ?? null,
+      bytesOut: raw.bytesOut ?? 0,
+      bytesErr: raw.bytesErr ?? 0,
+      tail: raw.tail ?? task.tail,
+      endedAt: raw.endedAt ?? null,
+      endedAtMs: raw.endedAtMs ?? 0,
+      pid: raw.pid ?? task.pid,
+      worktree: raw.worktree ?? task.worktree,
+    })
+    if (task.status === 'running' && !pidAlive(task.pid)) {
+      task.status = 'failed'
+      task.reason = task.reason ?? 'interrupted'
+      task.endedAt = task.endedAt ?? nowIso()
+      task.endedAtMs = task.endedAtMs || Date.now()
+    }
+  } catch {
+    /* 文件还没写出来就用内存值 */
+  }
+}
 
 function notifyWaiters(task) {
   const set = waiters.get(task.id)
@@ -284,6 +448,11 @@ function finish(task, code, signal) {
   task.endedAtMs = Date.now()
   if (task.timer) clearTimeout(task.timer)
   if (activeTaskId === task.id) activeTaskId = null
+  if (task.persistTimer) {
+    clearTimeout(task.persistTimer)
+    task.persistTimer = null
+  }
+  persistTask(task)
   notifyWaiters(task)
   log(
     `task ${task.id} ${task.status} code=${code} turns=${task.numTurns ?? '?'} ` +
@@ -423,11 +592,13 @@ function startTask(args) {
   })
   task.child = child
 
-  child.stdout.on('data', (chunk) => consumeStdout(task, chunk))
+  task.owned = true
+  child.stdout.on('data', (chunk) => { consumeStdout(task, chunk); schedulePersist(task) })
   child.stderr.on('data', (chunk) => {
     const text = chunk.toString('utf8')
     appendRaw(task, 'stderr', text)
     pushTail(task, text)
+    schedulePersist(task)
   })
   child.on('error', (error) => {
     pushTail(task, `\n[spawn error] ${error.message}\n`)
@@ -447,6 +618,7 @@ function startTask(args) {
 
   tasks.set(id, task)
   activeTaskId = id
+  persistTask(task)
 
   if (tasks.size > 50) {
     for (const [key, value] of tasks) {
@@ -470,19 +642,14 @@ function getTask(taskId) {
   return task
 }
 
-function awaitTask(task, waitSeconds) {
-  if (!(waitSeconds > 0) || task.status !== 'running') return Promise.resolve()
-  return new Promise((resolve) => {
-    const set = waiters.get(task.id) ?? new Set()
-    const done = () => {
-      clearTimeout(timer)
-      set.delete(done)
-      resolve()
-    }
-    const timer = setTimeout(done, waitSeconds * 1000)
-    set.add(done)
-    waiters.set(task.id, set)
-  })
+async function awaitTask(task, waitSeconds) {
+  if (!(waitSeconds > 0)) return
+  const deadline = Date.now() + waitSeconds * 1000
+  while (task.status === 'running' && Date.now() < deadline) {
+    refreshFromDisk(task)
+    if (task.status !== 'running') return
+    await new Promise((resolve) => setTimeout(resolve, 400))
+  }
 }
 
 async function statusTask(args) {
@@ -523,13 +690,42 @@ async function waitTask(args) {
   }
 }
 
+function killPid(pid) {
+  if (!pid) return
+  try {
+    if (process.platform === 'win32') {
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], () => {})
+    } else {
+      try {
+        process.kill(-pid, 'SIGKILL')
+      } catch {
+        try {
+          process.kill(pid, 'SIGKILL')
+        } catch {
+          /* already gone */
+        }
+      }
+    }
+  } catch (error) {
+    log('killPid failed:', error.message)
+  }
+}
+
 function cancelTask(args) {
   const taskId = typeof args?.taskId === 'string' ? args.taskId : ''
   if (!taskId) throw new Error('taskId is required')
   const task = getTask(taskId)
   if (task.status === 'running') {
     task.reason = 'cancelled'
-    killTree(task, 'cancelled')
+    if (task.owned) {
+      killTree(task, 'cancelled')
+    } else {
+      killPid(task.pid)
+      task.status = 'failed'
+      task.endedAt = nowIso()
+      task.endedAtMs = Date.now()
+      persistTask(task)
+    }
   }
   return taskView(task)
 }
@@ -743,7 +939,12 @@ rl.on('line', (line) => {
 
 function shutdown() {
   for (const task of tasks.values()) {
-    if (task.status === 'running') killTree(task, 'server_shutdown')
+    if (task.status !== 'running') continue
+    if (task.owned) {
+      task.reason = task.reason ?? 'server_shutdown'
+      persistTask(task)
+      killTree(task, 'server_shutdown')
+    }
   }
   process.exit(0)
 }
@@ -751,6 +952,8 @@ function shutdown() {
 process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)
 process.stdin.on('end', shutdown)
+
+loadTasks()
 
 log(
   `ready cli=${CLi_PATH} mode=${DEFAULT_MODE} isolation=${DEFAULT_ISOLATION} ` +

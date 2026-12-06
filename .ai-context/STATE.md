@@ -695,6 +695,25 @@ ROUND_FJK-TASK-PROGRESS（2026-12-06 晚，远程协作第三步：把任务进�
     任务状态需要落盘成文件才能跨 reload 存活（下一步）。
 - 未验证：Android 真机（当前无设备连接）；手机经中继的回传链路本轮未单独验。
 
+ROUND_FJK-TASK-PERSIST（2026-12-06 晚，任务状态落盘，跨实例重启可查）:
+- 背景：上一轮实测踩到——网关热重载会重启 MCP 实例，任务只存在内存里，重载后 `task_status` 直接
+  `unknown taskId`，正在跑的任务也丢了。本轮把状态写盘。
+- 实现（`tools/fjk-task-mcp/server.mjs`）：
+  · 每个任务一个状态文件 `<LOG_DIR>\<taskId>.json`（`%APPDATA%\com.fjk.agent\tasks`），
+    原子写（`.tmp` + rename），运行中按 1 s 节流落盘，终态立即落盘；
+    字段含 status/pid/usage/tail/worktree/exitCode/reason/numTurns —— 足够别的实例接着查与清理。
+  · 启动时 `loadTasks()` 扫目录（最多 200 个）恢复历史任务。
+  · 非本实例持有的任务：`task_status`/`task_wait` 每 400 ms 从磁盘刷新；pid 已死却仍标 running →
+    记 `failed`/`reason=interrupted`，不再假装在跑。
+  · `task_cancel` 跨实例可用：读文件里的 pid，`taskkill /T /F`。
+  · `shutdown` 先落盘再杀本实例的子进程。
+- 自测（假 CLI，免费）：34 项全 PASS，新增 5 项——状态文件落盘、落盘与内存一致、新实例能查到旧任务、
+  运行中任务带 pid、崩溃后不再假装 running。
+- 真机实测：21:28 起一个只读任务（20 s 完成，2 轮，≈$0.0048，worktree 分支 `fjk/task/task_mxbvn08t_def31b`）；
+  21:36:19 触发网关热重载（换 MCP env 值）后再查同一个 taskId → `task_status` 返回
+  `completed` + 结论 + `nextStep`，**不再是 unknown taskId**（tool result 原文可见完整 usage/tail）。
+- 仍缺：Android 真机验证（手机侧目前只是会话里的一行文本，没有独立进度卡片）。
+
 STAGE_REMAINING（此阶段还差什么，按依赖排序）:
 1. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
    手机端入口的中继回传未单独验证（同一 Agent 会话，只差中继一段）。
@@ -705,7 +724,7 @@ STAGE_REMAINING（此阶段还差什么，按依赖排序）:
    真机 14.0 s 跑通。
 4. ✅ 已完成（2026-12-06 20:23）：worktree 隔离（默认）+ 预算（$0.20 实时估算、超限即杀）+ `--max-turns 40` + 超时 900 s。
    **仍缺**：预算单价需按网关真实账单校准；手机端看不到任务进度/分支信息。
-5. 🟡 部分完成（2026-12-06 21:20）：任务进度以 `progressLine` 形式回到会话（手机订阅同一条消息流即可见）；
-   **还缺**：Android 真机验证、独立进度卡片（现在只有一行文本）、任务状态落盘（跨 reload 存活）。
+5. 🟡 部分完成：进度以 `progressLine` 回到会话（手机订阅同一条消息流即可见）；任务状态已落盘，
+   热重载后仍可查（`ROUND_FJK-TASK-PERSIST`）。**还缺**：Android 真机验证与独立进度卡片。
 6. （可选）DSH 凭证注入，作为第二个工人/备选。
 7. 更早遗留：中继生产部署授权项（Header token 真机验证、nginx 日志脱敏）、桌宠 Batch 2B（用户已后置）。
