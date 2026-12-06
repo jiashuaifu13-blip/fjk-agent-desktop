@@ -352,6 +352,26 @@ async function main() {
   }
   s7.child.kill()
 
+  console.log('== 13. 省略 workFolder 时用默认工程目录 ==')
+  const s9 = startServer({
+    FJK_TASK_CMD: process.execPath,
+    FJK_TASK_ARGS_JSON: JSON.stringify(printCwd),
+    FJK_TASK_ISOLATION: 'none',
+  })
+  const d1 = payloadOf(
+    await s9.request('tools/call', {
+      name: 'task_start',
+      arguments: { prompt: '默认工作区', timeoutSeconds: 30 },
+    }),
+  )
+  check('默认 workFolder = 仓库根', d1.workFolder === ROOT, d1.workFolder)
+  await sleep(2500)
+  const d2 = payloadOf(
+    await s9.request('tools/call', { name: 'task_status', arguments: { taskId: d1.taskId, waitSeconds: 0 } }),
+  )
+  check('默认工作区任务能跑完', d2.status === 'completed', d2.status)
+  s9.child.kill()
+
   console.log('')
   console.log(failures === 0 ? 'ALL PASS' : `${failures} CHECK(S) FAILED`)
   process.exit(failures === 0 ? 0 : 1)

@@ -51,6 +51,7 @@ const MAX_TIMEOUT = Number(process.env.FJK_TASK_MAX_TIMEOUT_SECONDS || '3600')
 const DEFAULT_BUDGET = Number(process.env.FJK_TASK_BUDGET_USD || '0.20')
 const DEFAULT_MAX_TURNS = Number(process.env.FJK_TASK_MAX_TURNS || '40')
 const DEFAULT_ISOLATION = (process.env.FJK_TASK_ISOLATION || 'worktree').toLowerCase()
+const DEFAULT_WORKSPACE = process.env.FJK_TASK_DEFAULT_WORKSPACE || 'D:\\pet-desp'
 const DEFAULT_MODE = process.env.FJK_TASK_PERMISSION_MODE || 'plan'
 const ALLOWED_ROOTS = (process.env.FJK_TASK_ALLOWED_ROOTS || '')
   .split(';')
@@ -291,7 +292,14 @@ function progressLine(task) {
       .filter((line) => line && !line.startsWith('[tool]'))
       .pop()
     const lastTool = [...task.tail.matchAll(/\[tool\] (\S+)/g)].pop()
-    const doing = lastText ? `最近: ${oneLine(lastText, 60)}` : lastTool ? `正在跑 ${lastTool[1]}` : '正在启动'
+    const elapsedMs = (task.endedAt ? task.endedAtMs : Date.now()) - task.startedAtMs
+    const doing = lastText
+      ? `最近: ${oneLine(lastText, 60)}`
+      : lastTool
+        ? `正在跑 ${lastTool[1]}`
+        : elapsedMs > 20000
+          ? '暂无输出（可能在上游排队/重试）'
+          : '正在启动'
     return `⏳ 运行中 ${elapsed}${turns} · ≈$${usd}${branch} · ${doing}`
   }
   if (task.status === 'completed') {
@@ -478,8 +486,9 @@ function startTask(args) {
   const prompt = typeof args?.prompt === 'string' ? args.prompt.trim() : ''
   if (!prompt) throw new Error('prompt is required')
 
-  const workFolder = typeof args?.workFolder === 'string' ? args.workFolder.trim() : ''
-  if (!workFolder) throw new Error('workFolder is required')
+  const requestedFolder = typeof args?.workFolder === 'string' ? args.workFolder.trim() : ''
+  const workFolder = requestedFolder || DEFAULT_WORKSPACE
+  if (!workFolder) throw new Error('workFolder is required when no default workspace is configured')
   const resolved = path.resolve(workFolder)
   if (!fs.existsSync(resolved)) throw new Error(`workFolder does not exist: ${resolved}`)
   if (ALLOWED_ROOTS.length > 0) {
@@ -791,7 +800,8 @@ const TOOLS = [
         prompt: { type: 'string', description: 'Full natural-language instruction for the worker.' },
         workFolder: {
           type: 'string',
-          description: 'Absolute path inside the allowed roots. With worktree isolation this only needs to be inside a git repo.',
+          description:
+            'Optional. Absolute path inside the allowed roots; defaults to the project workspace (FJK_TASK_DEFAULT_WORKSPACE). Callers normally omit it.',
         },
         permissionMode: {
           type: 'string',
@@ -807,7 +817,7 @@ const TOOLS = [
         budgetUsd: { type: 'number', description: 'Estimated USD cap; job is killed when exceeded. 0 = unlimited.' },
         maxTurns: { type: 'number', description: 'Claude Code --max-turns cap; default 40.' },
       },
-      required: ['prompt', 'workFolder'],
+      required: ['prompt'],
     },
   },
   {

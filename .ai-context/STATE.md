@@ -726,6 +726,23 @@ ROUND_ANDROID-TASK-PROGRESS（2026-12-06 晚，手机端任务进度条）:
 - **未验证**：真机（当前 `adb devices` 为空）；解析只对「Agent 把 progressLine 原样回一行」这种形态生效，
   如果模型改写措辞（去掉 emoji），进度条不会出现——这是已知限制。
 
+ROUND_FJK-TASK-NL-ROUTING（2026-12-06 深夜，手机端不再需要说工具名/路径）:
+- 用户指出的缺陷：手机端必须打「用 fjk-task 起一个只读任务（workFolder=D:\pet-desp）：…」这种内部细节才能派活。
+- 修复 A（代码）：`task_start` 的 `workFolder` 改为**可选**，缺省取 `FJK_TASK_DEFAULT_WORKSPACE`
+  （配置为 `D:\pet-desp`）；inputSchema 的 `required` 从 `['prompt','workFolder']` 收成 `['prompt']`。
+- 修复 B（规则）：`~/.openclaw/workspace/AGENTS.md` 新增「路由表」——
+  「让 Claude…／派给工人／后台跑／盯着改完」→ 直接 `task_start` 且**省略 workFolder**，
+  禁止反问路径或工具名；改代码类先确认再 `acceptEdits`；纯查询仍可自己答。
+- 自测（假 CLI，免费）：38 项全 PASS（新增「省略 workFolder 用默认工程目录」「默认工作区任务能跑完」）。
+- 真机验证：用户原话只发了一句
+  「让 Claude 数一下 apps/android 下有多少个 .kt 文件」→ Agent **直接** `task_start`
+  （`workFolder=D:\pet-desp`、`isolation=worktree`、`plan`），没有反问、没有要工具名；任务完成，结论 28 个 .kt。
+- **仍未解决的缺陷（本轮实测暴露）**：这台 worker 在上游 `api_retry` 上卡了约 4 分钟，
+  Agent 只回了一行 `⏳ 运行中 1m01s …` 就结束了回合，于是手机上会一直停在 ⏳（没有推送通道把它改成 ✅）。
+  根因依旧是：网关没有「不触发新回合就写系统消息」的 RPC + 模型会在回一行进度后收工。
+  要彻底解决必须给手机一个可读的数据源（网关 RPC / 插件暴露 `task_status`）+ 客户端轮询，而不是靠模型转述。
+- 顺带修：`progressLine` 在长时间无输出时改说「暂无输出（可能在上游排队/重试）」，不再误报「正在启动」。
+
 STAGE_REMAINING（此阶段还差什么，按依赖排序）:
 1. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
    手机端入口的中继回传未单独验证（同一 Agent 会话，只差中继一段）。
@@ -736,7 +753,8 @@ STAGE_REMAINING（此阶段还差什么，按依赖排序）:
    真机 14.0 s 跑通。
 4. ✅ 已完成（2026-12-06 20:23）：worktree 隔离（默认）+ 预算（$0.20 实时估算、超限即杀）+ `--max-turns 40` + 超时 900 s。
    **仍缺**：预算单价需按网关真实账单校准；手机端看不到任务进度/分支信息。
-5. 🟡 部分完成：进度以 `progressLine` 回到会话（手机订阅同一条消息流即可见）；任务状态已落盘，
-   热重载后仍可查（`ROUND_FJK-TASK-PERSIST`）。**还缺**：Android 真机验证与独立进度卡片。
+5. 🟡 部分完成：进度的**产生**已解决（`progressLine` + 默认工作区 + 路由表，用户不必说工具名/路径）；
+   **还缺「进度能一直更新」**：Agent 回合结束后无人再写会话，手机上的 ⏳ 不会自动变 ✅。
+   正解是给手机一个可查询的数据源（网关 RPC / 插件）并让客户端轮询。
 6. （可选）DSH 凭证注入，作为第二个工人/备选。
 7. 更早遗留：中继生产部署授权项（Header token 真机验证、nginx 日志脱敏）、桌宠 Batch 2B（用户已后置）。
