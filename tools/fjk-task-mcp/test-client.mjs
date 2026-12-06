@@ -1,27 +1,58 @@
 #!/usr/bin/env node
 /**
- * fjk-task MCP 自测（不花钱）：用 node 当假 CLI，验证 start/status/cancel/busy/timeout。
+ * fjk-task MCP 自测（不花钱）：用 node 当假 CLI，验证协议、异步、单并发、取消、超时、
+ * worktree 隔离、预算上限、cleanup。
  * 用法：node tools/fjk-task-mcp/test-client.mjs
  */
 
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import readline from 'node:readline'
 import path from 'node:path'
 import fs from 'node:fs'
 
 const SERVER = new URL('./server.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
-const WORK = path.resolve('.tmp', 'task-self-test')
-fs.mkdirSync(WORK, { recursive: true })
+const ROOT = path.resolve('.')
+const WORK = path.join(ROOT, '.tmp', 'task-self-test')
+const WT_ROOT = path.join(ROOT, '.tmp', 'task-self-test-worktrees')
+const REPO = path.join(ROOT, '.tmp', 'task-self-test-repo')
+const LOGS = path.join(ROOT, '.tmp', 'task-self-test-logs')
 
-const STUB_FAST = ['-e', "console.log('stub-start');setTimeout(()=>{console.log('stub-done')},3000)"]
-const STUB_SLOW = ['-e', "console.log('slow-start');setTimeout(()=>{console.log('slow-done')},60000)"]
+for (const dir of [WORK, WT_ROOT, LOGS]) {
+  fs.rmSync(dir, { recursive: true, force: true })
+  fs.mkdirSync(dir, { recursive: true })
+}
+
+// 建一个一次性 git 仓库，供 worktree 隔离测试
+fs.rmSync(REPO, { recursive: true, force: true })
+fs.mkdirSync(REPO, { recursive: true })
+const git = (args, cwd = REPO) =>
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], {
+    cwd,
+    encoding: 'utf8',
+  })
+git(['init', '-q'])
+fs.writeFileSync(path.join(REPO, 'README.md'), 'self-test repo\n')
+git(['add', '.'])
+git(['commit', '-q', '-m', 'init'])
+
+const printCwd = ['-e', "console.log(process.cwd());setTimeout(()=>console.log('stub-done'),1500)"]
+const sleepStub = ['-e', "console.log('slow-start');setTimeout(()=>console.log('slow-done'),60000)"]
+const budgetStub = [
+  '-e',
+  [
+    "const emit=(o)=>console.log(JSON.stringify(o));",
+    "emit({type:'assistant',message:{usage:{input_tokens:2000000,output_tokens:0},content:[{type:'text',text:'burning budget'}]}});",
+    'setTimeout(()=>{},60000);',
+  ].join(''),
+]
 
 function startServer(extraEnv) {
   const child = spawn(process.execPath, [SERVER], {
     env: {
       ...process.env,
-      FJK_TASK_LOG_DIR: path.resolve('.tmp', 'task-self-test-logs'),
-      FJK_TASK_ALLOWED_ROOTS: path.resolve('.'),
+      FJK_TASK_LOG_DIR: LOGS,
+      FJK_TASK_WORKTREE_ROOT: WT_ROOT,
+      FJK_TASK_ALLOWED_ROOTS: ROOT,
       ...extraEnv,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -50,10 +81,7 @@ function startServer(extraEnv) {
   return { child, request }
 }
 
-function payloadOf(response) {
-  return JSON.parse(response.result.content[0].text)
-}
-
+const payloadOf = (response) => JSON.parse(response.result.content[0].text)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 let failures = 0
 
@@ -61,7 +89,7 @@ function check(name, condition, detail) {
   if (condition) console.log(`  ✓ ${name}`)
   else {
     failures += 1
-    console.log(`  ✗ ${name}${detail ? ' → ' + JSON.stringify(detail) : ''}`)
+    console.log(`  ✗ ${name}${detail !== undefined ? ' → ' + JSON.stringify(detail) : ''}`)
   }
 }
 
@@ -69,90 +97,153 @@ async function main() {
   console.log('== 1. 协议与工具清单 ==')
   const { child, request } = startServer({
     FJK_TASK_CMD: process.execPath,
-    FJK_TASK_ARGS_JSON: JSON.stringify(STUB_FAST),
+    FJK_TASK_ARGS_JSON: JSON.stringify(printCwd),
     FJK_TASK_TIMEOUT_SECONDS: '30',
+    FJK_TASK_ISOLATION: 'none',
   })
-
   const init = await request('initialize', { protocolVersion: '2024-11-05' })
   check('initialize 返回 serverInfo', init.result?.serverInfo?.name === 'fjk-task', init.result)
+  const tools = await request('tools/list', {})
+  const names = (tools.result?.tools ?? []).map((t) => t.name)
+  check('5 个工具（含 task_cleanup）', names.length === 5 && names.includes('task_cleanup'), names)
 
-  const list = await request('tools/list', {})
-  const names = (list.result?.tools ?? []).map((t) => t.name)
-  check('暴露 4 个工具', names.length === 4 && names.includes('task_start'), names)
-
-  console.log('== 2. start 立即返回 ==')
-  const started = await request('tools/call', {
-    name: 'task_start',
-    arguments: { prompt: 'self-test', workFolder: WORK, timeoutSeconds: 30 },
-  })
-  const startedAt = Date.now()
-  const startPayload = payloadOf(started)
-  check('taskId 存在且 running', startPayload.status === 'running' && !!startPayload.taskId, startPayload)
-  check('start 不阻塞（<1500ms）', Date.now() - startedAt < 1500, Date.now() - startedAt)
-  check('plan 是默认权限模式', startPayload.permissionMode === 'plan', startPayload.permissionMode)
+  console.log('== 2. isolation=none：start 立即返回 ==')
+  const t0 = Date.now()
+  const started = payloadOf(
+    await request('tools/call', {
+      name: 'task_start',
+      arguments: { prompt: 'self-test', workFolder: WORK, timeoutSeconds: 30 },
+    }),
+  )
+  check('running + taskId', started.status === 'running' && !!started.taskId, started.status)
+  check('start 不阻塞（<1500ms）', Date.now() - t0 < 1500, Date.now() - t0)
+  check('默认 plan 模式', started.permissionMode === 'plan', started.permissionMode)
+  check('isolation=none 且无 worktree', started.isolation === 'none' && started.worktree === null, started.isolation)
 
   console.log('== 3. 单并发 ==')
-  const busy = await request('tools/call', {
-    name: 'task_start',
-    arguments: { prompt: 'second', workFolder: WORK },
-  })
-  check('第二个任务被 TASK_BUSY 拒绝', busy.result?.isError === true && payloadOf(busy).code === 'TASK_BUSY', payloadOf(busy))
+  const busy = payloadOf(
+    await request('tools/call', { name: 'task_start', arguments: { prompt: 'x', workFolder: WORK } }),
+  )
+  check('第二个任务被 TASK_BUSY 拒绝', busy.code === 'TASK_BUSY', busy)
 
-  console.log('== 4. 运行中看状态 ==')
-  await sleep(1200)
-  const mid = payloadOf(await request('tools/call', { name: 'task_status', arguments: { taskId: startPayload.taskId } }))
-  check('运行中状态为 running', mid.status === 'running', mid.status)
-  check('可见输出尾巴', mid.tail.includes('stub-start'), mid.tail)
-
-  console.log('== 5. 跑完变 completed ==')
-  await sleep(3000)
-  const done = payloadOf(await request('tools/call', { name: 'task_status', arguments: { taskId: startPayload.taskId } }))
-  check('状态 completed 且 exitCode 0', done.status === 'completed' && done.exitCode === 0, done)
-  check('输出尾巴含 stub-done', done.tail.includes('stub-done'), done.tail.slice(-200))
+  console.log('== 4. 跑完 completed ==')
+  await sleep(2600)
+  const done = payloadOf(await request('tools/call', { name: 'task_status', arguments: { taskId: started.taskId } }))
+  check('completed + exit 0', done.status === 'completed' && done.exitCode === 0, done.status)
+  check('尾巴里有 cwd', done.tail.includes(WORK), done.tail.slice(-160))
   check('日志文件存在', fs.existsSync(done.logFile), done.logFile)
 
-  console.log('== 6. workFolder 白名单 ==')
-  const outside = await request('tools/call', {
-    name: 'task_start',
-    arguments: { prompt: 'x', workFolder: 'C:\\Windows' },
-  })
-  check('越界目录被拒', outside.result?.isError === true, payloadOf(outside))
+  console.log('== 5. workFolder 白名单 ==')
+  const outside = payloadOf(
+    await request('tools/call', { name: 'task_start', arguments: { prompt: 'x', workFolder: 'C:\\Windows' } }),
+  )
+  check('越界目录被拒', outside.error !== undefined, outside)
 
-  console.log('== 7. cancel 杀进程树 ==')
+  console.log('== 6. worktree 隔离 ==')
+  const wt = payloadOf(
+    await request('tools/call', {
+      name: 'task_start',
+      arguments: { prompt: 'wt', workFolder: REPO, isolation: 'worktree', timeoutSeconds: 30 },
+    }),
+  )
+  check('worktree 信息齐全', !!wt.worktree?.path && !!wt.worktree?.branch, wt.worktree)
+  check('worktree 目录已创建', fs.existsSync(wt.worktree.path), wt.worktree.path)
+  check('分支名带任务号', String(wt.worktree.branch).startsWith('fjk/task/'), wt.worktree.branch)
+  await sleep(2200)
+  const wtDone = payloadOf(await request('tools/call', { name: 'task_status', arguments: { taskId: wt.taskId } }))
+  check('worker 在 worktree 里跑', wtDone.tail.includes(WT_ROOT), wtDone.tail.slice(-160))
+  const branches = execFileSync('git', ['-C', REPO, 'branch', '--list'], { encoding: 'utf8' })
+  check('主仓库出现隔离分支', branches.includes(wt.worktree.branch), branches.trim())
+  const statusClean = execFileSync('git', ['-C', REPO, 'status', '--porcelain'], { encoding: 'utf8' })
+  check('主工作树仍干净', statusClean.trim() === '', statusClean)
+
+  console.log('== 7. cleanup：无提交删分支，有提交留分支 ==')
+  const cleaned = payloadOf(
+    await request('tools/call', { name: 'task_cleanup', arguments: { taskId: wt.taskId } }),
+  )
+  check('已删除 worktree', cleaned.removed === true && !fs.existsSync(wt.worktree.path), cleaned)
+  const branchesAfter = execFileSync('git', ['-C', REPO, 'branch', '--list'], { encoding: 'utf8' })
+  check('无提交 → 分支被删', !branchesAfter.includes(wt.worktree.branch), branchesAfter.trim())
+
+  const wt2 = payloadOf(
+    await request('tools/call', {
+      name: 'task_start',
+      arguments: { prompt: 'wt2', workFolder: REPO, isolation: 'worktree', timeoutSeconds: 30 },
+    }),
+  )
+  await sleep(2200)
+  fs.writeFileSync(path.join(wt2.worktree.path, 'worker.txt'), 'work\n')
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'add', '.'], {
+    cwd: wt2.worktree.path,
+  })
+  execFileSync(
+    'git',
+    ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'worker commit'],
+    { cwd: wt2.worktree.path },
+  )
+  const cleaned2 = payloadOf(
+    await request('tools/call', { name: 'task_cleanup', arguments: { taskId: wt2.taskId } }),
+  )
+  const branchesAfter2 = execFileSync('git', ['-C', REPO, 'branch', '--list'], { encoding: 'utf8' })
+  check('有提交 → 分支保留', cleaned2.commits === 1 && branchesAfter2.includes(wt2.worktree.branch), cleaned2)
+  check('主工作树仍干净', execFileSync('git', ['-C', REPO, 'status', '--porcelain'], { encoding: 'utf8' }).trim() === '')
+
+  console.log('== 8. cancel 杀进程树 ==')
   const slow = payloadOf(
     await request('tools/call', {
       name: 'task_start',
       arguments: { prompt: 'slow', workFolder: WORK, timeoutSeconds: 120 },
     }),
   )
-  await sleep(800)
+  await sleep(700)
   const cancelled = payloadOf(await request('tools/call', { name: 'task_cancel', arguments: { taskId: slow.taskId } }))
   await sleep(1500)
-  const afterCancel = payloadOf(await request('tools/call', { name: 'task_status', arguments: { taskId: slow.taskId } }))
-  check('cancel 后不再是 running', afterCancel.status !== 'running', afterCancel.status)
+  const afterCancel = payloadOf(
+    await request('tools/call', { name: 'task_status', arguments: { taskId: slow.taskId } }),
+  )
+  check('cancel 后不再 running', afterCancel.status !== 'running', afterCancel.status)
   check('cancel 记录原因', cancelled.reason === 'cancelled', cancelled.reason)
 
   child.kill()
+  await sleep(300)
 
-  console.log('== 8. 超时自动杀 ==')
-  const second = startServer({
+  console.log('== 9. 超时自动杀 ==')
+  const s2 = startServer({
     FJK_TASK_CMD: process.execPath,
-    FJK_TASK_ARGS_JSON: JSON.stringify(STUB_SLOW),
-    FJK_TASK_ALLOWED_ROOTS: path.resolve('.'),
+    FJK_TASK_ARGS_JSON: JSON.stringify(sleepStub),
+    FJK_TASK_ISOLATION: 'none',
   })
-  const t = payloadOf(
-    await second.request('tools/call', {
+  const t1 = payloadOf(
+    await s2.request('tools/call', {
       name: 'task_start',
       arguments: { prompt: 'timeout', workFolder: WORK, timeoutSeconds: 1 },
     }),
   )
   await sleep(3000)
-  const timedOut = payloadOf(
-    await second.request('tools/call', { name: 'task_status', arguments: { taskId: t.taskId } }),
+  const timedOut = payloadOf(await s2.request('tools/call', { name: 'task_status', arguments: { taskId: t1.taskId } }))
+  check('超时后 failed', timedOut.status === 'failed', timedOut.status)
+  check('原因 timeout', timedOut.reason === 'timeout', timedOut.reason)
+  s2.child.kill()
+  await sleep(300)
+
+  console.log('== 10. 预算上限（实时估算）==')
+  const s3 = startServer({
+    FJK_TASK_CMD: process.execPath,
+    FJK_TASK_ARGS_JSON: JSON.stringify(budgetStub),
+    FJK_TASK_ISOLATION: 'none',
+  })
+  const b1 = payloadOf(
+    await s3.request('tools/call', {
+      name: 'task_start',
+      arguments: { prompt: 'budget', workFolder: WORK, budgetUsd: 0.01, timeoutSeconds: 60 },
+    }),
   )
-  check('超时后状态 failed', timedOut.status === 'failed', timedOut.status)
-  check('超时原因记录为 timeout', timedOut.reason === 'timeout', timedOut.reason)
-  second.child.kill()
+  await sleep(2500)
+  const over = payloadOf(await s3.request('tools/call', { name: 'task_status', arguments: { taskId: b1.taskId } }))
+  check('超预算被杀', over.status === 'failed', over.status)
+  check('原因 budget_exceeded', over.reason === 'budget_exceeded', over.reason)
+  check('估算金额已记录', over.usage.estimatedUsd > 0.01, over.usage)
+  s3.child.kill()
 
   console.log('')
   console.log(failures === 0 ? 'ALL PASS' : `${failures} CHECK(S) FAILED`)

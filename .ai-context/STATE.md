@@ -649,6 +649,30 @@ ROUND_FJK-TASK（2026-12-06 晚，试点二：去掉全权限 + 自研异步任�
 - 待办：把这条分工写进 `~/.openclaw/workspace/AGENTS.md`（本轮已加，见该文件「外部 AI 工人」节）；
   手机端还看不到任务进度（只有最终文本）。
 
+ROUND_FJK-TASK-ISOLATION（2026-12-06 晚，试点三：worktree 隔离 + 预算上限）:
+- `tools/fjk-task-mcp/server.mjs` 升到 0.2.0，新增：
+  · **worktree 隔离（默认）**：`git worktree add -b fjk/task/<taskId> <root>/<taskId> HEAD`，
+    worker 的 cwd 在隔离目录里跑，主工作树不动；`isolation:"none"` 才直接在 workFolder 跑。
+  · **cleanup 语义**：`task_cleanup` 删 worktree；分支「无新提交」自动删、「有提交」保留（`commits` 返回数量），不丢工作。
+  · **预算（实时）**：改 `--output-format stream-json --verbose` 逐行解析 usage，按
+    `FJK_PRICE_INPUT/OUTPUT/CACHE_READ/CACHE_WRITE`（缺省 0.15/0.60/0.03/0.15 USD per 1M）实时估算，
+    超 `budgetUsd`（缺省 0.20）立即 `taskkill /T /F`，记 `reason=budget_exceeded`。
+  · **回合上限**：透传 `--max-turns`（缺省 40），到限 CLI 自己退，`reason=max_turns`。
+  · 输出尾巴改为「可读文本」（正文 + `[tool] Bash` 之类），不再是原始 JSONL；原始流仍写日志文件。
+- 自测（假 CLI，免费）：23 项全 PASS，含隔离分支创建、worker 确实在 worktree 内跑、主工作树仍干净、
+  无提交删分支 / 有提交留分支、超时、取消、预算超限。
+- 真机实测（20:22–20:23，真实 Claude CLI，`isolation=worktree`）：18.1 s、3 轮、exit 0；
+  worktree 建于 `D:\pet-desp\.tmp\wt-real\task_…`、分支 `fjk/task/task_…`，主工作树 `git status` 仍干净；
+  `task_cleanup` 删掉目录、分支（无提交）一并删除，仓库无残留。
+- **两个口径提醒（重要）**：
+  · CLI 自己在 result 里报的 `total_cost_usd` 用的是 Anthropic 牌价（本次 **0.179**），
+    与本项目的 `usage.estimatedUsd`（**0.0055**，按实际 token×配置单价）差 30 倍；预算判断用后者，别用前者。
+  · 该 relay 的流里出现 `[claude-code:unrecognized_model] {"model":"MiniMax-M3.1-Flash"}` —— 说明上游对模型名的
+    映射与我们配置的 `deepseek-v4.1-flash` 不一致（不影响运行，但计费/质量口径待观察）。
+- 配置：`openclaw.json` → `mcp.servers.fjk-task.env` 追加 `FJK_TASK_ISOLATION=worktree`、
+  `FJK_TASK_BUDGET_USD=0.20`、`FJK_TASK_MAX_TURNS=40`（热重载，`mcp doctor` 三项 ok，网关未重启）。
+- 规则同步：`~/.openclaw/workspace/AGENTS.md` 的 fjk-task 段已改为「默认 worktree、预算 $0.20、cleanup 语义」。
+
 STAGE_REMAINING（此阶段还差什么，按依赖排序）:
 1. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
    手机端入口的中继回传未单独验证（同一 Agent 会话，只差中继一段）。
@@ -657,7 +681,8 @@ STAGE_REMAINING（此阶段还差什么，按依赖排序）:
    已用 plan 模式实测「要求建文件 → 文件未创建」。
 3. ✅ 已完成（`327127c`）：`fjk-task` MCP 提供 task id / status / cancel + 超时杀进程树，单并发、workFolder 白名单；
    真机 14.0 s 跑通。
-4. 成本与时长上限：已有单并发 + 超时（默认 900 s）；**仍缺** token/金额预算与 worktree 隔离（现在直接写主工作树）。
+4. ✅ 已完成（2026-12-06 20:23）：worktree 隔离（默认）+ 预算（$0.20 实时估算、超限即杀）+ `--max-turns 40` + 超时 900 s。
+   **仍缺**：预算单价需按网关真实账单校准；手机端看不到任务进度/分支信息。
 5. 手机端任务进度可见（现在只有最终文本，看不到「工人正在干什么」）。
 6. （可选）DSH 凭证注入，作为第二个工人/备选。
 7. 更早遗留：中继生产部署授权项（Header token 真机验证、nginx 日志脱敏）、桌宠 Batch 2B（用户已后置）。

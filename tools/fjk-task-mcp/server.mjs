@@ -1,32 +1,38 @@
 #!/usr/bin/env node
 /**
- * FJK Task MCP —— 给「项目 Agent 调本地 Claude Code」加一层异步任务语义。
+ * FJK Task MCP —— 给「项目 Agent 调本地 Claude Code」加异步任务语义。
  *
  * 为什么要有它：
  *   @steipete/claude-code-mcp 是「一次同步调用、跑完才返回」，一个 15 分钟的活会卡住整个会话，
  *   且没有 task id / status / cancel。本 server 把同一件事拆成：
  *     task_start  → 立刻返回 taskId（子进程在后台跑）
- *     task_status → 看状态、耗时、输出尾巴
+ *     task_status → 看状态、耗时、token、花费、输出尾巴
  *     task_cancel → 杀进程树
+ *     task_cleanup→ 清理 worktree
  *
- * 实现约束（与项目一致）：
- *   - 零第三方依赖，手写 JSON-RPC over stdio（每行一个 JSON）。
- *   - 单并发：已有 running 任务时 task_start 直接报 TASK_BUSY，不排队。
- *   - 超时：默认 900s，到点走 cancel（杀进程树），状态记 failed(timeout)。
- *   - 日志：每个任务 $FJK_TASK_LOG_DIR/<id>.log（默认 %APPDATA%\com.fjk.agent\tasks）。
- *   - workFolder 必须是绝对路径且存在，且（若配置了）落在 FJK_TASK_ALLOWED_ROOTS 内。
+ * 三个硬约束（与项目一致）：
+ *   1) 隔离：默认每个任务新建一个 git worktree + 分支 fjk/task/<id>，worker 只在里面改，
+ *      主工作树永远干净；任务结束目录保留，供人 review 后自行 merge/清理。
+ *   2) 预算：默认按 deepseek-flash 单价实时估算 token 花费，超 FJK_TASK_BUDGET_USD 立即杀进程；
+ *      另有 --max-turns 回合上限与整体超时。
+ *   3) 单并发：已有任务在跑时新任务直接 TASK_BUSY。
  *
  * 环境变量：
- *   FJK_TASK_CMD                  CLI 路径（缺省 CLAUDE_CLI_NAME 或 npm 全局 claude.exe）
- *   FJK_TASK_ARGS_JSON            （测试用）参数模板 JSON 数组，用 "{{prompt}}" 占位
- *   FJK_TASK_TIMEOUT_SECONDS      默认超时，缺省 900
- *   FJK_TASK_MAX_TIMEOUT_SECONDS  单次允许的最大超时，缺省 3600
- *   FJK_TASK_LOG_DIR              任务日志目录
- *   FJK_TASK_ALLOWED_ROOTS        允许的 workFolder 前缀，分号分隔；为空则不限制
- *   FJK_TASK_PERMISSION_MODE      缺省 plan（plan/manual/auto/acceptEdits/bypassPermissions）
+ *   FJK_TASK_CMD                   CLI 路径（缺省 CLAUDE_CLI_NAME 或 npm 全局 claude.exe）
+ *   FJK_TASK_ARGS_JSON             （测试用）参数模板 JSON 数组，"{{prompt}}" 为占位符
+ *   FJK_TASK_TIMEOUT_SECONDS       默认超时，缺省 900
+ *   FJK_TASK_MAX_TIMEOUT_SECONDS   单次允许的最大超时，缺省 3600
+ *   FJK_TASK_BUDGET_USD            默认预算（美元），缺省 0.20；0 表示不限
+ *   FJK_TASK_MAX_TURNS             默认回合上限，缺省 40
+ *   FJK_TASK_ISOLATION             worktree | none，缺省 worktree
+ *   FJK_TASK_LOG_DIR               任务日志目录
+ *   FJK_TASK_WORKTREE_ROOT         worktree 落盘根目录
+ *   FJK_TASK_ALLOWED_ROOTS         允许的 workFolder 前缀，分号分隔；为空则不限制
+ *   FJK_TASK_PERMISSION_MODE       缺省 plan
+ *   FJK_PRICE_INPUT / OUTPUT / CACHE_READ / CACHE_WRITE   USD / 1M tokens，缺省 0.15 / 0.60 / 0.03 / 0.15
  */
 
-import { spawn, execFile } from 'node:child_process'
+import { spawn, execFile, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -34,17 +40,29 @@ import readline from 'node:readline'
 import crypto from 'node:crypto'
 
 const SERVER_NAME = 'fjk-task'
-const SERVER_VERSION = '0.1.0'
+const SERVER_VERSION = '0.2.0'
 
 const APP_DATA = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
 const LOG_DIR = process.env.FJK_TASK_LOG_DIR || path.join(APP_DATA, 'com.fjk.agent', 'tasks')
+const WORKTREE_ROOT =
+  process.env.FJK_TASK_WORKTREE_ROOT || path.join(APP_DATA, 'com.fjk.agent', 'worktrees')
 const DEFAULT_TIMEOUT = Number(process.env.FJK_TASK_TIMEOUT_SECONDS || '900')
 const MAX_TIMEOUT = Number(process.env.FJK_TASK_MAX_TIMEOUT_SECONDS || '3600')
+const DEFAULT_BUDGET = Number(process.env.FJK_TASK_BUDGET_USD || '0.20')
+const DEFAULT_MAX_TURNS = Number(process.env.FJK_TASK_MAX_TURNS || '40')
+const DEFAULT_ISOLATION = (process.env.FJK_TASK_ISOLATION || 'worktree').toLowerCase()
 const DEFAULT_MODE = process.env.FJK_TASK_PERMISSION_MODE || 'plan'
 const ALLOWED_ROOTS = (process.env.FJK_TASK_ALLOWED_ROOTS || '')
   .split(';')
   .map((s) => s.trim())
   .filter(Boolean)
+
+const PRICE = {
+  input: Number(process.env.FJK_PRICE_INPUT || '0.15'),
+  output: Number(process.env.FJK_PRICE_OUTPUT || '0.60'),
+  cacheRead: Number(process.env.FJK_PRICE_CACHE_READ || '0.03'),
+  cacheWrite: Number(process.env.FJK_PRICE_CACHE_WRITE || '0.15'),
+}
 
 const CLi_PATH =
   process.env.FJK_TASK_CMD ||
@@ -63,27 +81,40 @@ function log(...args) {
   console.error('[fjk-task]', ...args)
 }
 
-function ensureLogDir() {
-  fs.mkdirSync(LOG_DIR, { recursive: true })
-}
-
 function nowIso() {
   return new Date().toISOString()
 }
 
+function estimateUsd(usage) {
+  return (
+    (usage.inputTokens / 1e6) * PRICE.input +
+    (usage.outputTokens / 1e6) * PRICE.output +
+    (usage.cacheReadTokens / 1e6) * PRICE.cacheRead +
+    (usage.cacheWriteTokens / 1e6) * PRICE.cacheWrite
+  )
+}
+
 function taskView(task) {
+  const estimated = estimateUsd(task.usage)
   return {
     taskId: task.id,
     status: task.status,
     permissionMode: task.permissionMode,
     workFolder: task.workFolder,
+    worktree: task.worktree,
+    isolation: task.isolation,
     startedAt: task.startedAt,
     endedAt: task.endedAt,
     elapsedMs: (task.endedAt ? task.endedAtMs : Date.now()) - task.startedAtMs,
     timeoutSeconds: task.timeoutSeconds,
+    budgetUsd: task.budgetUsd,
+    maxTurns: task.maxTurns,
     exitCode: task.exitCode,
     signal: task.signal,
     reason: task.reason ?? null,
+    usage: { ...task.usage, estimatedUsd: Number(estimated.toFixed(6)) },
+    reportedCostUsd: task.reportedCostUsd,
+    numTurns: task.numTurns,
     bytesOut: task.bytesOut,
     bytesErr: task.bytesErr,
     logFile: task.logFile,
@@ -91,15 +122,88 @@ function taskView(task) {
   }
 }
 
-function appendLog(task, stream, chunk) {
-  const text = chunk.toString('utf8')
+function appendRaw(task, stream, text) {
   if (stream === 'stdout') task.bytesOut += Buffer.byteLength(text)
   else task.bytesErr += Buffer.byteLength(text)
-  task.tail = (task.tail + text).slice(-TAIL_LIMIT)
   try {
     fs.appendFileSync(task.logFile, text)
   } catch (error) {
     log('append log failed:', error.message)
+  }
+}
+
+function pushTail(task, text) {
+  if (!text) return
+  task.tail = (task.tail + text).slice(-TAIL_LIMIT)
+}
+
+/** stream-json：逐行解析，抽取正文、工具名、usage、最终花费。 */
+function consumeStdout(task, chunk) {
+  const text = chunk.toString('utf8')
+  appendRaw(task, 'stdout', text)
+  task.stdoutBuffer += text
+  let index
+  while ((index = task.stdoutBuffer.indexOf('\n')) >= 0) {
+    const line = task.stdoutBuffer.slice(0, index).trim()
+    task.stdoutBuffer = task.stdoutBuffer.slice(index + 1)
+    if (!line) continue
+    handleStreamLine(task, line)
+  }
+}
+
+function handleStreamLine(task, line) {
+  let event
+  try {
+    event = JSON.parse(line)
+  } catch {
+    pushTail(task, line + '\n')
+    return
+  }
+
+  if (event.type === 'assistant' && event.message) {
+    const message = event.message
+    if (message.usage) {
+      task.usage.inputTokens += Number(message.usage.input_tokens ?? 0)
+      task.usage.outputTokens += Number(message.usage.output_tokens ?? 0)
+      task.usage.cacheReadTokens += Number(message.usage.cache_read_input_tokens ?? 0)
+      task.usage.cacheWriteTokens += Number(message.usage.cache_creation_input_tokens ?? 0)
+    }
+    for (const block of message.content ?? []) {
+      if (block?.type === 'text' && block.text) pushTail(task, block.text + '\n')
+      else if (block?.type === 'tool_use') pushTail(task, `[tool] ${block.name}\n`)
+    }
+    checkBudget(task)
+    return
+  }
+
+  if (event.type === 'result') {
+    if (typeof event.total_cost_usd === 'number') task.reportedCostUsd = event.total_cost_usd
+    if (typeof event.num_turns === 'number') task.numTurns = event.num_turns
+    if (event.usage) {
+      task.usage.inputTokens = Number(event.usage.input_tokens ?? task.usage.inputTokens)
+      task.usage.outputTokens = Number(event.usage.output_tokens ?? task.usage.outputTokens)
+      task.usage.cacheReadTokens = Number(
+        event.usage.cache_read_input_tokens ?? task.usage.cacheReadTokens,
+      )
+      task.usage.cacheWriteTokens = Number(
+        event.usage.cache_creation_input_tokens ?? task.usage.cacheWriteTokens,
+      )
+    }
+    if (typeof event.result === 'string' && event.result) pushTail(task, event.result + '\n')
+    if (event.subtype && String(event.subtype).includes('max_turns')) task.reason = 'max_turns'
+    if (event.is_error) task.reason = task.reason ?? 'cli_error'
+    checkBudget(task)
+  }
+}
+
+function checkBudget(task) {
+  if (!(task.budgetUsd > 0)) return
+  if (task.status !== 'running') return
+  const estimated = estimateUsd(task.usage)
+  if (estimated > task.budgetUsd) {
+    pushTail(task, `\n[budget] 估算 $${estimated.toFixed(4)} 超过上限 $${task.budgetUsd}，已中止\n`)
+    task.reason = 'budget_exceeded'
+    killTree(task, 'budget_exceeded')
   }
 }
 
@@ -131,7 +235,24 @@ function finish(task, code, signal) {
   task.endedAtMs = Date.now()
   if (task.timer) clearTimeout(task.timer)
   if (activeTaskId === task.id) activeTaskId = null
-  log(`task ${task.id} ${task.status} code=${code}`)
+  log(
+    `task ${task.id} ${task.status} code=${code} turns=${task.numTurns ?? '?'} ` +
+      `usd≈${estimateUsd(task.usage).toFixed(4)}`,
+  )
+}
+
+function runGit(repo, args) {
+  return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', windowsHide: true }).trim()
+}
+
+function createWorktree(taskId, repo) {
+  const root = runGit(repo, ['rev-parse', '--show-toplevel'])
+  const base = runGit(root, ['rev-parse', 'HEAD'])
+  fs.mkdirSync(WORKTREE_ROOT, { recursive: true })
+  const dir = path.join(WORKTREE_ROOT, taskId)
+  const branch = `fjk/task/${taskId}`
+  runGit(root, ['worktree', 'add', '-b', branch, dir, 'HEAD'])
+  return { repo: root, path: dir, branch, base, createdAt: nowIso() }
 }
 
 function startTask(args) {
@@ -141,7 +262,6 @@ function startTask(args) {
   const workFolder = typeof args?.workFolder === 'string' ? args.workFolder.trim() : ''
   if (!workFolder) throw new Error('workFolder is required')
   const resolved = path.resolve(workFolder)
-  if (!path.isAbsolute(resolved)) throw new Error('workFolder must be absolute')
   if (!fs.existsSync(resolved)) throw new Error(`workFolder does not exist: ${resolved}`)
   if (ALLOWED_ROOTS.length > 0) {
     const normalized = resolved.toLowerCase()
@@ -151,75 +271,122 @@ function startTask(args) {
     if (!ok) throw new Error(`workFolder outside allowed roots: ${resolved}`)
   }
 
-  const mode = typeof args?.permissionMode === 'string' && args.permissionMode.trim()
-    ? args.permissionMode.trim()
-    : DEFAULT_MODE
+  const mode =
+    typeof args?.permissionMode === 'string' && args.permissionMode.trim()
+      ? args.permissionMode.trim()
+      : DEFAULT_MODE
   if (!['plan', 'manual', 'auto', 'acceptEdits', 'bypassPermissions'].includes(mode)) {
     throw new Error(`invalid permissionMode: ${mode}`)
   }
 
+  const isolation =
+    typeof args?.isolation === 'string' && args.isolation.trim()
+      ? args.isolation.trim().toLowerCase()
+      : DEFAULT_ISOLATION
+  if (!['worktree', 'none'].includes(isolation)) throw new Error(`invalid isolation: ${isolation}`)
+
   const requested = Number(args?.timeoutSeconds ?? DEFAULT_TIMEOUT)
-  const timeoutSeconds = Number.isFinite(requested) && requested > 0
-    ? Math.min(Math.round(requested), MAX_TIMEOUT)
-    : DEFAULT_TIMEOUT
+  const timeoutSeconds =
+    Number.isFinite(requested) && requested > 0 ? Math.min(Math.round(requested), MAX_TIMEOUT) : DEFAULT_TIMEOUT
+
+  const budgetRequested = args?.budgetUsd === undefined ? DEFAULT_BUDGET : Number(args.budgetUsd)
+  const budgetUsd = Number.isFinite(budgetRequested) && budgetRequested >= 0 ? budgetRequested : DEFAULT_BUDGET
+
+  const turnsRequested = args?.maxTurns === undefined ? DEFAULT_MAX_TURNS : Number(args.maxTurns)
+  const maxTurns =
+    Number.isFinite(turnsRequested) && turnsRequested > 0 ? Math.round(turnsRequested) : DEFAULT_MAX_TURNS
 
   if (activeTaskId) {
     throw Object.assign(new Error('TASK_BUSY: another task is running'), { code: 'TASK_BUSY' })
   }
 
-  ensureLogDir()
+  fs.mkdirSync(LOG_DIR, { recursive: true })
   const id = `task_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`
   const logFile = path.join(LOG_DIR, `${id}.log`)
 
+  let cwd = resolved
+  let worktree = null
+  if (isolation === 'worktree') {
+    try {
+      worktree = createWorktree(id, resolved)
+      cwd = worktree.path
+    } catch (error) {
+      throw new Error(`worktree isolation failed (set isolation:"none" to bypass): ${error.message}`)
+    }
+  }
+
   const cliArgs = ARGS_TEMPLATE
     ? ARGS_TEMPLATE.map((part) => (part === '{{prompt}}' ? prompt : part))
-    : ['--permission-mode', mode, '-p', prompt]
+    : [
+        '--permission-mode',
+        mode,
+        '-p',
+        prompt,
+        '--output-format',
+        'stream-json',
+        '--verbose',
+        '--max-turns',
+        String(maxTurns),
+      ]
 
   fs.writeFileSync(
     logFile,
-    `# task ${id}\n# started ${nowIso()}\n# cwd ${resolved}\n# mode ${mode}\n# timeout ${timeoutSeconds}s\n# cli ${CLi_PATH}\n# prompt:\n${prompt}\n# ---- output ----\n`,
+    `# task ${id}\n# started ${nowIso()}\n# cwd ${cwd}\n# mode ${mode}\n# isolation ${isolation}\n` +
+      `# timeout ${timeoutSeconds}s\n# budget $${budgetUsd}\n# maxTurns ${maxTurns}\n# cli ${CLi_PATH}\n` +
+      `# prompt:\n${prompt}\n# ---- stream ----\n`,
   )
 
   const task = {
     id,
     status: 'running',
     permissionMode: mode,
+    isolation,
     workFolder: resolved,
+    worktree,
     startedAt: nowIso(),
     startedAtMs: Date.now(),
     endedAt: null,
     endedAtMs: 0,
     timeoutSeconds,
+    budgetUsd,
+    maxTurns,
     exitCode: null,
     signal: null,
     reason: null,
+    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    reportedCostUsd: null,
+    numTurns: null,
     bytesOut: 0,
     bytesErr: 0,
     tail: '',
+    stdoutBuffer: '',
     logFile,
     child: null,
     timer: null,
   }
 
   const child = spawn(CLi_PATH, cliArgs, {
-    cwd: resolved,
+    cwd,
     shell: false,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   task.child = child
 
-  child.stdout.on('data', (chunk) => appendLog(task, 'stdout', chunk))
-  child.stderr.on('data', (chunk) => appendLog(task, 'stderr', chunk))
+  child.stdout.on('data', (chunk) => consumeStdout(task, chunk))
+  child.stderr.on('data', (chunk) => {
+    const text = chunk.toString('utf8')
+    appendRaw(task, 'stderr', text)
+    pushTail(task, text)
+  })
   child.on('error', (error) => {
-    appendLog(task, 'stderr', `\n[spawn error] ${error.message}\n`)
+    pushTail(task, `\n[spawn error] ${error.message}\n`)
     task.reason = `spawn_error: ${error.message}`
     finish(task, -1, null)
   })
   child.on('close', (code, signal) => {
-    const wasRunning = task.status === 'running'
+    if (task.stdoutBuffer.trim()) handleStreamLine(task, task.stdoutBuffer.trim())
     finish(task, code, signal)
-    if (wasRunning && task.reason === 'timeout') task.reason = 'timeout'
   })
 
   task.timer = setTimeout(() => {
@@ -238,7 +405,7 @@ function startTask(args) {
     }
   }
 
-  log(`task ${id} started pid=${child.pid} mode=${mode}`)
+  log(`task ${id} started pid=${child.pid} mode=${mode} isolation=${isolation} cwd=${cwd}`)
   return taskView(task)
 }
 
@@ -265,6 +432,42 @@ function cancelTask(args) {
   return taskView(task)
 }
 
+function cleanupTask(args) {
+  const taskId = typeof args?.taskId === 'string' ? args.taskId : ''
+  if (!taskId) throw new Error('taskId is required')
+  const task = getTask(taskId)
+  if (task.status === 'running') throw new Error('task still running; cancel it first')
+
+  const result = { taskId, removed: false, keptBranch: null, deletedBranch: null, reason: null }
+  if (!task.worktree) {
+    result.reason = 'no worktree'
+    return result
+  }
+
+  const { repo, path: dir, branch, base } = task.worktree
+  try {
+    // 只有「没有任何新提交」的分支才删；有提交就保留，避免丢工作
+    let commits = null
+    try {
+      commits = Number(runGit(repo, ['rev-list', '--count', `${base}..${branch}`]) || '0')
+    } catch {
+      commits = null
+    }
+    if (fs.existsSync(dir)) runGit(repo, ['worktree', 'remove', '--force', dir])
+    result.removed = true
+    if (commits === 0) {
+      runGit(repo, ['branch', '-D', branch])
+      result.deletedBranch = branch
+    } else {
+      result.keptBranch = branch
+      result.commits = commits
+    }
+  } catch (error) {
+    result.reason = error.message
+  }
+  return result
+}
+
 function listTasks() {
   const items = [...tasks.values()].map((task) => ({
     taskId: task.id,
@@ -272,6 +475,8 @@ function listTasks() {
     startedAt: task.startedAt,
     elapsedMs: (task.endedAt ? task.endedAtMs : Date.now()) - task.startedAtMs,
     workFolder: task.workFolder,
+    worktreeBranch: task.worktree?.branch ?? null,
+    usd: Number(estimateUsd(task.usage).toFixed(4)),
     reason: task.reason ?? null,
   }))
   return { count: items.length, tasks: items, activeTaskId }
@@ -281,28 +486,36 @@ const TOOLS = [
   {
     name: 'task_start',
     description:
-      'Start a background Claude Code task and return immediately with a taskId. Use when the job may take minutes. Then poll task_status. One task at a time.',
+      'Start a background Claude Code task in an isolated git worktree and return a taskId immediately. Poll with task_status; stop with task_cancel. One task at a time.',
     inputSchema: {
       type: 'object',
       properties: {
-        prompt: { type: 'string', description: 'The full natural-language instruction for the worker.' },
+        prompt: { type: 'string', description: 'Full natural-language instruction for the worker.' },
         workFolder: {
           type: 'string',
-          description: 'Absolute working directory for the worker; must exist and be inside allowed roots.',
+          description: 'Absolute path inside the allowed roots. With worktree isolation this only needs to be inside a git repo.',
         },
         permissionMode: {
           type: 'string',
           enum: ['plan', 'manual', 'auto', 'acceptEdits', 'bypassPermissions'],
-          description: 'Permission mode; defaults to plan (read-only).',
+          description: 'Defaults to plan (read-only).',
         },
-        timeoutSeconds: { type: 'number', description: 'Hard timeout; killed when exceeded. Default 900.' },
+        isolation: {
+          type: 'string',
+          enum: ['worktree', 'none'],
+          description: 'worktree (default) creates a temp branch/worktree; none runs directly in workFolder.',
+        },
+        timeoutSeconds: { type: 'number', description: 'Hard timeout; default 900.' },
+        budgetUsd: { type: 'number', description: 'Estimated USD cap; job is killed when exceeded. 0 = unlimited.' },
+        maxTurns: { type: 'number', description: 'Claude Code --max-turns cap; default 40.' },
       },
       required: ['prompt', 'workFolder'],
     },
   },
   {
     name: 'task_status',
-    description: 'Get status, elapsed time, exit code and the tail of output for a task.',
+    description:
+      'Status, elapsed time, exit code, token usage, estimated USD, worktree branch and the tail of output.',
     inputSchema: {
       type: 'object',
       properties: { taskId: { type: 'string' } },
@@ -311,7 +524,16 @@ const TOOLS = [
   },
   {
     name: 'task_cancel',
-    description: 'Cancel a running task (kills the whole process tree).',
+    description: 'Cancel a running task (kills the whole process tree). The worktree is kept.',
+    inputSchema: {
+      type: 'object',
+      properties: { taskId: { type: 'string' } },
+      required: ['taskId'],
+    },
+  },
+  {
+    name: 'task_cleanup',
+    description: 'Remove the task worktree after review. The branch is kept so no commit is lost.',
     inputSchema: {
       type: 'object',
       properties: { taskId: { type: 'string' } },
@@ -320,10 +542,14 @@ const TOOLS = [
   },
   {
     name: 'task_list',
-    description: 'List known tasks in this MCP process (memory only).',
+    description: 'List tasks known to this MCP process (memory only).',
     inputSchema: { type: 'object', properties: {} },
   },
 ]
+
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + '\n')
+}
 
 function ok(id, result) {
   send({ jsonrpc: '2.0', id, result })
@@ -331,10 +557,6 @@ function ok(id, result) {
 
 function fail(id, code, message) {
   send({ jsonrpc: '2.0', id, error: { code, message } })
-}
-
-function send(message) {
-  process.stdout.write(JSON.stringify(message) + '\n')
 }
 
 function handleToolCall(id, params) {
@@ -345,9 +567,9 @@ function handleToolCall(id, params) {
     if (name === 'task_start') payload = startTask(args)
     else if (name === 'task_status') payload = statusTask(args)
     else if (name === 'task_cancel') payload = cancelTask(args)
+    else if (name === 'task_cleanup') payload = cleanupTask(args)
     else if (name === 'task_list') payload = listTasks()
     else throw new Error(`unknown tool: ${name}`)
-
     ok(id, { content: [{ type: 'text', text: JSON.stringify(payload) }], isError: false })
   } catch (error) {
     ok(id, {
@@ -408,4 +630,7 @@ process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)
 process.stdin.on('end', shutdown)
 
-log(`ready cli=${CLi_PATH} mode=${DEFAULT_MODE} logDir=${LOG_DIR}`)
+log(
+  `ready cli=${CLi_PATH} mode=${DEFAULT_MODE} isolation=${DEFAULT_ISOLATION} ` +
+    `budget=$${DEFAULT_BUDGET} maxTurns=${DEFAULT_MAX_TURNS} logDir=${LOG_DIR}`,
+)
