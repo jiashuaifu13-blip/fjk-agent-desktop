@@ -36,6 +36,23 @@ object FjkTokens {
         val messageMaxWidthFraction = 0.88f
     }
 
+    object Motion {
+        const val messageEnterMs = 200
+        const val pageEnterMs = 220
+        const val pressInMs = 90
+        const val pressOutMs = 120
+        const val statusColorMs = 180
+        const val initialSkeletonMs = 250L
+        const val pressedScale = 0.97f
+        val messageOffset = Spacing.xs
+    }
+
+    object Skeleton {
+        const val rows = 3
+        const val titleWidth = 0.62f
+        const val subtitleWidth = 0.84f
+    }
+
     object Light {
         val primary = Color(0xFFA94770)
         val onPrimary = Color(0xFFFFFFFF)

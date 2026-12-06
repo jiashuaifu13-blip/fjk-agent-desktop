@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -24,6 +25,8 @@ import com.fjk.remote.ui.ApprovalSheet
 import com.fjk.remote.ui.ChatScreen
 import com.fjk.remote.ui.ConnectScreen
 import com.fjk.remote.ui.SessionListScreen
+import com.fjk.remote.ui.components.FjkPageEntrance
+import com.fjk.remote.ui.components.LocalFjkRestoringChat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -58,7 +61,6 @@ private fun RemoteApp(tokens: TokenStore) {
     var busy by remember { mutableStateOf(false) }
     var uiError by remember { mutableStateOf<String?>(null) }
     var dismissedApproval by remember { mutableStateOf<String?>(null) }
-
     LaunchedEffect(remote) {
         if (!tokens.deviceToken.isNullOrBlank() && !tokens.gatewayToken.isNullOrBlank()) remote.connect()
     }
@@ -75,54 +77,58 @@ private fun RemoteApp(tokens: TokenStore) {
         }
     }
     Box(Modifier.fillMaxSize()) {
-        when (page) {
-            "connect" -> ConnectScreen(
-                initialToken = remember { tokens.gatewayToken.orEmpty() },
-                hasPairing = tokens.deviceToken != null,
-                busy = busy,
-                status = when (state) {
-                    RemoteSession.State.DISCONNECTED -> "未连接"
-                    RemoteSession.State.CONNECTING -> "正在连接中继 / 重连中"
-                    RemoteSession.State.HANDSHAKING -> "等待 Gateway v4 握手"
-                    RemoteSession.State.READY -> "已连接"
-                },
-                error = uiError ?: remoteError,
-                onPair = { gateway, code ->
-                    guarded {
-                        val result = pairing.pair(code)
-                        tokens.gatewayToken = gateway
-                        tokens.deviceToken = result.deviceToken
-                        remote.connect()
-                    }
-                },
-                onConnect = { gateway ->
-                    tokens.gatewayToken = gateway
-                    remote.connect()
+        CompositionLocalProvider(LocalFjkRestoringChat provides (state != RemoteSession.State.READY)) {
+            FjkPageEntrance(page) {
+                when (page) {
+                    "connect" -> ConnectScreen(
+                        initialToken = remember { tokens.gatewayToken.orEmpty() },
+                        hasPairing = tokens.deviceToken != null,
+                        busy = busy,
+                        status = when (state) {
+                            RemoteSession.State.DISCONNECTED -> "未连接"
+                            RemoteSession.State.CONNECTING -> "正在连接中继 / 重连中"
+                            RemoteSession.State.HANDSHAKING -> "等待 Gateway v4 握手"
+                            RemoteSession.State.READY -> "已连接"
+                        },
+                        error = uiError ?: remoteError,
+                        onPair = { gateway, code ->
+                            guarded {
+                                val result = pairing.pair(code)
+                                tokens.gatewayToken = gateway
+                                tokens.deviceToken = result.deviceToken
+                                remote.connect()
+                            }
+                        },
+                        onConnect = { gateway ->
+                            tokens.gatewayToken = gateway
+                            remote.connect()
+                        }
+                    )
+                    "sessions" -> SessionListScreen(
+                        sessions = sessions,
+                        onRefresh = { guarded { remote.refreshSessions() } },
+                        onChoose = { key ->
+                            if (state == RemoteSession.State.READY) {
+                                currentKey = key
+                                page = "chat"
+                                guarded { remote.openSession(key) }
+                            } else uiError = "连接恢复中，请稍后操作"
+                        },
+                        onDisconnect = { remote.disconnect() },
+                        error = uiError ?: remoteError
+                    )
+                    "chat" -> ChatScreen(
+                        sessionKey = currentKey,
+                        messages = messages,
+                        busy = busy || state != RemoteSession.State.READY,
+                        error = uiError ?: remoteError ?: if (state != RemoteSession.State.READY) "连接恢复中…" else null,
+                        approvalNotice = approvalNotice,
+                        onBack = { page = "sessions" },
+                        onSend = { text -> guarded { remote.sendChat(text) } },
+                        onAbort = { guarded { remote.abortChat() } }
+                    )
                 }
-            )
-            "sessions" -> SessionListScreen(
-                sessions = sessions,
-                onRefresh = { guarded { remote.refreshSessions() } },
-                onChoose = { key ->
-                    if (state == RemoteSession.State.READY) {
-                        currentKey = key
-                        page = "chat"
-                        guarded { remote.openSession(key) }
-                    } else uiError = "连接恢复中，请稍后操作"
-                },
-                onDisconnect = { remote.disconnect() },
-                error = uiError ?: remoteError
-            )
-            "chat" -> ChatScreen(
-                sessionKey = currentKey,
-                messages = messages,
-                busy = busy || state != RemoteSession.State.READY,
-                error = uiError ?: remoteError ?: if (state != RemoteSession.State.READY) "连接恢复中…" else null,
-                approvalNotice = approvalNotice,
-                onBack = { page = "sessions" },
-                onSend = { text -> guarded { remote.sendChat(text) } },
-                onAbort = { guarded { remote.abortChat() } }
-            )
+            }
         }
         val visible = approvals.firstOrNull { it.id != dismissedApproval }
         if (visible != null) {

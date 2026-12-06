@@ -9,13 +9,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -23,6 +23,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,8 +31,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.fjk.remote.net.RemoteSession
 import com.fjk.remote.theme.FjkTokens
-import com.fjk.remote.theme.LocalFjkExtraColors
+import com.fjk.remote.ui.components.FjkPressButton
+import com.fjk.remote.ui.components.FjkErrorNotice
 import com.fjk.remote.ui.components.FjkMessageBubble
+import com.fjk.remote.ui.components.LocalFjkRestoringChat
+import com.fjk.remote.ui.components.fjkMessageEntrance
+import com.fjk.remote.ui.components.rememberFjkMessageEntrances
 import com.fjk.remote.ui.components.FjkNoticeBar
 import com.fjk.remote.ui.components.FjkStatusPill
 import com.fjk.remote.ui.components.FjkStatusTone
@@ -49,7 +54,22 @@ fun ChatScreen(
 ) {
     var draft by remember(sessionKey) { mutableStateOf("") }
     val scroll = rememberLazyListState()
-    val extra = LocalFjkExtraColors.current
+    // The first openSession runs through the existing guarded/busy path.
+    // Suppress history even when the first snapshot is empty.
+    var openingHistory by remember(sessionKey) { mutableStateOf(true) }
+    var observedOpeningBusy by remember(sessionKey) { mutableStateOf(busy) }
+    val restoring = LocalFjkRestoringChat.current
+    val entrances = rememberFjkMessageEntrances(
+        sessionKey = sessionKey,
+        identities = messages.map { it.identity },
+        suppressNew = openingHistory || restoring
+    )
+    SideEffect {
+        if (openingHistory) {
+            if (busy) observedOpeningBusy = true
+            if (!busy && (observedOpeningBusy || messages.isNotEmpty())) openingHistory = false
+        }
+    }
 
     LaunchedEffect(messages.size, messages.lastOrNull()?.text) {
         if (messages.isNotEmpty()) scroll.animateScrollToItem(messages.lastIndex)
@@ -59,6 +79,7 @@ fun ChatScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            .imePadding()
             .padding(horizontal = FjkTokens.Spacing.md, vertical = FjkTokens.Spacing.sm),
         verticalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.sm)
     ) {
@@ -73,7 +94,7 @@ fun ChatScreen(
             ) {
                 Text("会话列表")
             }
-            Button(
+            FjkPressButton(
                 onClick = onAbort,
                 modifier = Modifier.height(FjkTokens.Size.buttonHeight),
                 shape = RoundedCornerShape(FjkTokens.Radius.button)
@@ -115,7 +136,8 @@ fun ChatScreen(
                 FjkMessageBubble(
                     roleLabel = if (isUser) "我" else "助手",
                     message = line.text,
-                    isUser = isUser
+                    isUser = isUser,
+                    modifier = Modifier.fjkMessageEntrance(entrances[line.identity])
                 )
             }
         }
@@ -128,11 +150,7 @@ fun ChatScreen(
         }
 
         if (!error.isNullOrBlank()) {
-            Text(
-                text = "错误：$error",
-                color = extra.danger,
-                style = MaterialTheme.typography.bodySmall
-            )
+            FjkErrorNotice(text = "错误：$error")
         }
 
         Surface(
@@ -153,11 +171,12 @@ fun ChatScreen(
                     keyboardOptions = KeyboardOptions.Default,
                     shape = RoundedCornerShape(FjkTokens.Radius.field)
                 )
-                Button(
+                FjkPressButton(
                     onClick = {
                         val message = draft.trim()
                         if (message.isNotEmpty()) {
                             draft = ""
+                            openingHistory = false // UI animation gate only.
                             onSend(message)
                         }
                     },

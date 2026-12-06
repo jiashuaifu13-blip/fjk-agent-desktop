@@ -46,7 +46,8 @@ fun ApprovalSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.background
+        containerColor = MaterialTheme.colorScheme.background,
+        scrimColor = MaterialTheme.colorScheme.scrim
     ) {
         FjkApprovalCard(
             title = approval.title,

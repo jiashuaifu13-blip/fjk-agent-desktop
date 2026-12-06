@@ -1,11 +1,16 @@
 package com.fjk.remote.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.fjk.remote.theme.FjkTokens
@@ -33,9 +38,20 @@ fun FjkStatusPill(
             MaterialTheme.colorScheme.onSurfaceVariant
     }
 
+    val darkPolarity = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val animatedContainer = key(darkPolarity) {
+        animateColorAsState(
+            targetValue = container,
+            animationSpec = tween(FjkTokens.Motion.statusColorMs, easing = FastOutSlowInEasing),
+            label = "fjk-status-container"
+        )
+    }
+    // Foregrounds are kept opaque and switch with the semantic tone; animate
+    // the background only. Within each theme the semantic foregrounds share
+    // the same light/dark polarity, preserving readable intermediate frames.
     Surface(
         modifier = modifier,
-        color = container,
+        color = animatedContainer.value,
         contentColor = content,
         shape = CircleShape
     ) {
