@@ -40,6 +40,8 @@ import com.fjk.remote.ui.components.rememberFjkMessageEntrances
 import com.fjk.remote.ui.components.FjkNoticeBar
 import com.fjk.remote.ui.components.FjkStatusPill
 import com.fjk.remote.ui.components.FjkStatusTone
+import com.fjk.remote.ui.components.FjkTaskProgressBar
+import com.fjk.remote.ui.components.findFjkTaskProgress
 
 @Composable
 fun ChatScreen(
@@ -64,6 +66,8 @@ fun ChatScreen(
         identities = messages.map { it.identity },
         suppressNew = openingHistory || restoring
     )
+    val taskProgress = remember(messages) { findFjkTaskProgress(messages.map { it.text }) }
+
     SideEffect {
         if (openingHistory) {
             if (busy) observedOpeningBusy = true
@@ -151,6 +155,10 @@ fun ChatScreen(
 
         if (!error.isNullOrBlank()) {
             FjkErrorNotice(text = "错误：$error")
+        }
+
+        if (taskProgress != null) {
+            FjkTaskProgressBar(progress = taskProgress)
         }
 
         Surface(

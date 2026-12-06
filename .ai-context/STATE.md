@@ -714,6 +714,18 @@ ROUND_FJK-TASK-PERSIST（2026-12-06 晚，任务状态落盘，跨实例重启�
   `completed` + 结论 + `nextStep`，**不再是 unknown taskId**（tool result 原文可见完整 usage/tail）。
 - 仍缺：Android 真机验证（手机侧目前只是会话里的一行文本，没有独立进度卡片）。
 
+ROUND_ANDROID-TASK-PROGRESS（2026-12-06 晚，手机端任务进度条）:
+- 新组件 `apps/android/.../ui/components/FjkTaskProgressBar.kt`：
+  · `findFjkTaskProgress(texts)` 从消息列表**倒序**扫最后一条行首为 `⏳`/`✅`/`❌` 的进度行，
+    解析成 `FjkTaskProgress(tone, title, detail)`；只认行首 emoji，避免把正文引用误判。
+  · `FjkTaskProgressBar` 用语义色卡片（warning/success/danger 容器色，复用 `LocalFjkExtraColors`），
+    标题「任务进行中 / 任务完成 / 任务失败」，正文两行截断（耗时·轮次·花费·分支·结论）。
+- `ChatScreen` 在错误条与输入框之间渲染，消息变化时 `remember(messages)` 重算；无进度行时不占位。
+- 构建：`gradle assembleDebug` **PASS**（JAVA_HOME=D:\Android\jdk17、GRADLE_USER_HOME=D:\Android\gradle-home），
+  APK 23.92 MB @21:54，产物里能看到 `FjkTaskProgressBarKt.dex`。
+- **未验证**：真机（当前 `adb devices` 为空）；解析只对「Agent 把 progressLine 原样回一行」这种形态生效，
+  如果模型改写措辞（去掉 emoji），进度条不会出现——这是已知限制。
+
 STAGE_REMAINING（此阶段还差什么，按依赖排序）:
 1. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
    手机端入口的中继回传未单独验证（同一 Agent 会话，只差中继一段）。
