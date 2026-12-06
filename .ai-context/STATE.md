@@ -529,3 +529,25 @@ ROUND_REMOTE-CONNECT-UX-BATCH1（2026-12-05，Batch 1 = A+B+C 已落地，待生
   ③真机 APK 验证 Header 路径；④配对端点无限流、码可重复兑换（已知安全遗留）。
 - 未做（按用户要求留到下一批）：/remote/control/launch、Agent 自启、Android 在线状态 UI、
   P0-2 配对下发 Gateway Token。
+
+ROUND_REMOTE-UI-START（2026-12-06，手机端 UI 改造阶段启动）:
+- 本轮之前已完成的收尾（均已提交推送）：
+  · 3314713 桌面端「远程连接」卡片：一键启停 PC Agent + 三灯状态（连接器/电脑/手机）
+  · 41905e5 卡片改用既有 design token（connection-state-row / badge / fjk-persona-*）
+  · dbb0117 对话错误分类：余额不足/凭证冷却/限流/密钥失效/上下文超限/真实网络问题，
+    不再一律显示"网关连接失败"（原因：402 会触发网关 auth profile 冷却且不可配置）
+  · ccb47be「模型凭证」卡片：models.authStatus 展示各 provider profile 与用量
+    （实测该接口不含冷却字段，冷却原因仍由 dbb0117 的错误分类呈现）
+  · 9b8f0b5 中继 /remote/health 补 CORS（根因：缺 ACAO 导致 WebView fetch 被拦，
+    卡片恒显示"手机未连接"）；桌面端同时区分"状态未知"与"未连接"
+- 用户已自行配置备用模型（本轮不涉及）。
+- 手机端 UI 改造：**方案已给、代码未动**。已确认的技术事实：
+  · 二次元风格 Compose 成套开源库不存在；只能材质+配色+字体+插画叠加
+  · 四条路线：A 自建 design system / B 套 Miuix(Apache-2.0) / C 参考 Kotatsu(GPL,只看)与
+    Mihon(Apache-2.0,可参考代码) / D Figma 稿翻译
+  · 素材：得意黑(标题,OFL)、霞鹜文楷(正文,OFL)、Tabler/Phosphor 图标(MIT)、Fluent Emoji(MIT)
+  · 现状：4 个界面（连接/会话列表/聊天/审批），Material3 默认主题
+- 待用户拍板四项：①风格（粉白/暗色/双主题）②组件策略（自建/Miuix）③字体（要不要得意黑）
+  ④范围（只 4 界面/含桌宠页）。
+- 协作方式：按恢复卡回到网页 AI 主笔 + 本地助手落地；网页 AI 出设计规格与代码，
+  本地助手落地并做兼容调整、构建、真机验收。
