@@ -33,6 +33,7 @@ import { ConnectionRepair } from './ConnectionRepair'
 import { useVirtualMessages } from '../hooks/useVirtualMessages'
 import { PersonaCard } from './PersonaCard'
 import { GuardCard } from './GuardCard'
+import { RemoteCard } from './RemoteCard'
 import { MemoryCard } from './MemoryCard'
 import { MusicPlayer } from './MusicPlayer'
 import { VoiceBar, VoiceCard } from './VoiceBar'
@@ -850,6 +851,7 @@ export function DesktopTerminal() {
             <GuardCard />
 
             <MemoryCard />
+            <RemoteCard />
 
             <VoiceCard />
 

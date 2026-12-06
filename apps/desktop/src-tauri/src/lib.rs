@@ -24,6 +24,7 @@ mod pet_memory;
 mod policy_file;
 mod provider_catalog;
 mod provider_models;
+mod remote_agent;
 
 use tauri::Manager;
 
@@ -132,6 +133,9 @@ pub fn run() {
             gateway::gateway_connect,
             gateway::gateway_request,
             gateway::gateway_disconnect,
+    remote_agent::remote_agent_status,
+    remote_agent::remote_agent_start,
+    remote_agent::remote_agent_stop,
             gateway_launch::gateway_ensure_running,
             gateway_repair::gateway_repair,
             gateway_repair::gateway_repair_status,
