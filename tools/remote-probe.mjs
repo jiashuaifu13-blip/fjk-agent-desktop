@@ -85,6 +85,17 @@ function parseArgs(argv) {
         out.waitBefore = Number(next())
         i += 1
         break
+      case '--events':
+        out.events = true
+        break
+      case '--events-wait':
+        out.eventsWait = Number(next())
+        i += 1
+        break
+      case '--params-file':
+        out.params = JSON.parse(fs.readFileSync(next(), 'utf8'))
+        i += 1
+        break
       case '--params':
         out.params = JSON.parse(next())
         i += 1
@@ -467,6 +478,18 @@ async function main() {
       const detail = error.detail ? JSON.stringify(error.detail).slice(0, 160) : error.message
       console.log(`  ${method.padEnd(20)} ✗ ${detail}`)
     }
+  }
+
+  if (args.events) {
+    const wait = (args.eventsWait ?? 20) * 1000
+    console.log(`  listening events for ${wait / 1000}s `)
+    listeners.message.push((text) => {
+      try {
+        const f = JSON.parse(text)
+        if (f.type === 'event') console.log('EVENT ' + f.event + ' ' + JSON.stringify(f.payload ?? {}).slice(0, 2500))
+      } catch (e) {}
+    })
+    await new Promise((r) => setTimeout(r, wait))
   }
 
   if (args.hold > 0) { console.log(`  holding s `); await new Promise((r) => setTimeout(r, args.hold * 1000)) }
