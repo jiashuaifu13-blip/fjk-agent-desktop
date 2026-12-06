@@ -1,22 +1,31 @@
 package com.fjk.remote.ui
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.dp
 import com.fjk.remote.net.RemoteSession
+import com.fjk.remote.theme.FjkTokens
+import com.fjk.remote.theme.LocalFjkExtraColors
+import com.fjk.remote.ui.components.FjkBrandHeader
+import com.fjk.remote.ui.components.FjkEmptyState
+import com.fjk.remote.ui.components.FjkSessionRow
 
 @Composable
 fun SessionListScreen(
@@ -26,23 +35,68 @@ fun SessionListScreen(
     onDisconnect: () -> Unit,
     error: String? = null
 ) {
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(onClick = onRefresh) { Text("刷新会话") }
-            Button(onClick = onDisconnect) { Text("断开连接") }
+    val extra = LocalFjkExtraColors.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(horizontal = FjkTokens.Spacing.lg, vertical = FjkTokens.Spacing.xl)
+    ) {
+        FjkBrandHeader(title = "会话列表")
+        Spacer(Modifier.height(FjkTokens.Spacing.xl))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.sm)
+        ) {
+            Button(
+                onClick = onRefresh,
+                modifier = Modifier.weight(1f).height(FjkTokens.Size.buttonHeight),
+                shape = RoundedCornerShape(FjkTokens.Radius.button)
+            ) {
+                Text("刷新会话")
+            }
+            OutlinedButton(
+                onClick = onDisconnect,
+                modifier = Modifier.weight(1f).height(FjkTokens.Size.buttonHeight),
+                shape = RoundedCornerShape(FjkTokens.Radius.button)
+            ) {
+                Text("断开连接")
+            }
         }
-        // 会话列表为空时把错误原因显示出来，避免"暂无会话"掩盖真实失败
+
         if (!error.isNullOrBlank()) {
-            Text(error, color = Color(0xFFB3261E), modifier = Modifier.padding(top = 12.dp))
+            Text(
+                text = error,
+                color = extra.danger,
+                modifier = Modifier.padding(top = FjkTokens.Spacing.md),
+                style = MaterialTheme.typography.bodyMedium
+            )
         }
-        if (sessions.isEmpty() && error.isNullOrBlank()) Text("暂无会话，尝试刷新")
-        LazyColumn {
-            items(sessions, key = { it.key }) { session ->
-                Column(Modifier.fillMaxWidth().clickable { onChoose(session.key) }.padding(vertical = 14.dp)) {
-                    Text(session.title)
-                    Text(session.key)
+
+        if (sessions.isEmpty() && error.isNullOrBlank()) {
+            FjkEmptyState(
+                title = "暂无会话，尝试刷新",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(vertical = FjkTokens.Spacing.md),
+                verticalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.sm)
+            ) {
+                items(sessions, key = { it.key }) { session ->
+                    FjkSessionRow(
+                        title = session.title,
+                        sessionKey = session.key,
+                        onClick = { onChoose(session.key) }
+                    )
                 }
-                HorizontalDivider()
             }
         }
     }

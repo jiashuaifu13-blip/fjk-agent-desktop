@@ -5,7 +5,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -20,6 +19,7 @@ import androidx.compose.ui.Modifier
 import com.fjk.remote.data.PairingClient
 import com.fjk.remote.data.TokenStore
 import com.fjk.remote.net.RemoteSession
+import com.fjk.remote.theme.FjkTheme
 import com.fjk.remote.ui.ApprovalSheet
 import com.fjk.remote.ui.ChatScreen
 import com.fjk.remote.ui.ConnectScreen
@@ -32,7 +32,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val store = TokenStore(applicationContext)
         setContent {
-            MaterialTheme {
+            FjkTheme {
                 Surface(Modifier.fillMaxSize()) {
                     RemoteApp(store)
                 }
