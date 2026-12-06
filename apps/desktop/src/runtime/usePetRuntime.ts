@@ -572,6 +572,14 @@ export function usePetRuntime(
   const activeSessionKeyRef =
     useRef<string | null>(null)
 
+  // 外部客户端（手机）发起的对话：桌面端不合成气泡，改用节流刷新历史，
+  // 让 chat.history 成为唯一真相源，避免与本地流式气泡去重打架。
+  const foreignSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastSyncedSeqRef = useRef<number>(0)
+  const foreignSyncRef = useRef<
+    ((event: { type?: string; sessionKey?: string; messageSeq?: number }) => void) | null
+  >(null)
+
   const emotionRef = useRef<PetEmotionEngine | null>(null)
 
   const workStatesRef = useRef<string[]>([
@@ -1169,6 +1177,14 @@ export function usePetRuntime(
               type: 'gateway/event',
               event,
             })
+
+            foreignSyncRef.current?.(
+              event as {
+                type?: string
+                sessionKey?: string
+                messageSeq?: number
+              },
+            )
 
             if (
               event.type !==
@@ -1914,6 +1930,43 @@ export function usePetRuntime(
             (action: unknown) =>
               store.dispatch(action),
         }) as ChatControllerLike
+
+      foreignSyncRef.current = (event) => {
+        const key = activeSessionKeyRef.current
+        if (!key) return
+        if (event.sessionKey && event.sessionKey !== key) return
+        // 本地正在流式输出时不刷新历史，否则会覆盖本地气泡
+        if (controller.isGenerating) return
+
+        const seq = typeof event.messageSeq === 'number' ? event.messageSeq : 0
+        if (event.type === 'session.message') {
+          if (seq <= 0 || seq <= lastSyncedSeqRef.current) return
+          lastSyncedSeqRef.current = seq
+        } else if (event.type !== 'agent') {
+          return
+        }
+
+        if (foreignSyncTimerRef.current !== null) return
+
+        foreignSyncTimerRef.current = setTimeout(() => {
+          foreignSyncTimerRef.current = null
+          void (async () => {
+            try {
+              if (controller.isGenerating) return
+              const historyClient = gatewayClientRef.current
+              if (!historyClient) return
+              const history = await historyClient.send('chat.history', {
+                sessionKey: key,
+                limit: 50,
+              })
+              if (activeSessionKeyRef.current !== key) return
+              controller.replaceMessages(readChatHistoryMessages(history))
+            } catch {
+              // 同步失败不打断对话；后续事件会再次触发
+            }
+          })()
+        }, 600)
+      }
 
       ;(controller as any).onDispatch = (targetKey: string) => {
         const current = settingsOverviewRef.current
@@ -3133,6 +3186,8 @@ export function usePetRuntime(
       adapter.setSessionKey(targetKey)
       activeSessionKeyRef.current =
         targetKey
+
+      lastSyncedSeqRef.current = 0
 
       try {
         window.localStorage.setItem(
