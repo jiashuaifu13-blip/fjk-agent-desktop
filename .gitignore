@@ -69,3 +69,7 @@ local.properties
 .gradle/
 *.apk
 *.aab
+
+# 插件运行时入口（源码，非构建产物）
+!extensions/*/dist/
+!extensions/*/dist/**

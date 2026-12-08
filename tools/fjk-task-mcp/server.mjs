@@ -5,15 +5,15 @@
  * 为什么要有它：
  *   @steipete/claude-code-mcp 是「一次同步调用、跑完才返回」，一个 15 分钟的活会卡住整个会话，
  *   且没有 task id / status / cancel。本 server 把同一件事拆成：
- *     task_start  → 立刻返回 taskId（子进程在后台跑）
+ *     task_start  → 准备并返回 taskId，等待手机批准；task_run 才启动独立 worker
  *     task_status → 看状态、耗时、token、花费、输出尾巴
  *     task_cancel → 杀进程树
  *     task_cleanup→ 清理 worktree
  *
  * 三个硬约束（与项目一致）：
  *   1) 隔离：默认每个任务新建一个 git worktree + 分支 fjk/task/<id>，worker 只在里面改，
- *      主工作树永远干净；任务结束目录保留，供人 review 后自行 merge/清理。
- *   2) 预算：默认按 deepseek-flash 单价实时估算 token 花费，超 FJK_TASK_BUDGET_USD 立即杀进程；
+ *      默认工作树独立（worktree 不是安全沙箱）；任务结束目录保留，供人 review 后自行 merge/清理。
+ *   2) 预算：默认按 FJK_PRICE_* 配置单价实时估算 token 花费，超 FJK_TASK_BUDGET_USD 立即杀进程；
  *      另有 --max-turns 回合上限与整体超时。
  *   3) 单并发：已有任务在跑时新任务直接 TASK_BUSY。
  *
@@ -23,12 +23,12 @@
  *   FJK_TASK_TIMEOUT_SECONDS       默认超时，缺省 900
  *   FJK_TASK_MAX_TIMEOUT_SECONDS   单次允许的最大超时，缺省 3600
  *   FJK_TASK_BUDGET_USD            默认预算（美元），缺省 0.20；0 表示不限
- *   FJK_TASK_MAX_TURNS             默认回合上限，缺省 40
+ *   FJK_TASK_MAX_TURNS             默认回合上限，缺省 44
  *   FJK_TASK_ISOLATION             worktree | none，缺省 worktree
  *   FJK_TASK_LOG_DIR               任务日志目录
  *   FJK_TASK_WORKTREE_ROOT         worktree 落盘根目录
  *   FJK_TASK_ALLOWED_ROOTS         允许的 workFolder 前缀，分号分隔；为空则不限制
- *   FJK_TASK_PERMISSION_MODE       缺省 plan
+ *   FJK_APPROVAL_DEVICE_ID         允许批准的可信设备 ID（非凭据）；每轮模式缺省 plan
  *   FJK_PRICE_INPUT / OUTPUT / CACHE_READ / CACHE_WRITE   USD / 1M tokens，缺省 0.15 / 0.60 / 0.03 / 0.15
  */
 
@@ -38,9 +38,13 @@ import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
 import crypto from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { StringDecoder } from 'node:string_decoder'
+import { EXTRA_FIELDS, LIVE, fault, validId, atomicJson, withLock, allTasks, digestTask,
+  readTask, consumeApproval, approvalRecord } from '../../extensions/fjk-approval/dist/task-store.mjs'
 
 const SERVER_NAME = 'fjk-task'
-const SERVER_VERSION = '0.2.0'
+const SERVER_VERSION = '0.3.0'
 
 const APP_DATA = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
 const LOG_DIR = process.env.FJK_TASK_LOG_DIR || path.join(APP_DATA, 'com.fjk.agent', 'tasks')
@@ -49,10 +53,10 @@ const WORKTREE_ROOT =
 const DEFAULT_TIMEOUT = Number(process.env.FJK_TASK_TIMEOUT_SECONDS || '900')
 const MAX_TIMEOUT = Number(process.env.FJK_TASK_MAX_TIMEOUT_SECONDS || '3600')
 const DEFAULT_BUDGET = Number(process.env.FJK_TASK_BUDGET_USD || '0.20')
-const DEFAULT_MAX_TURNS = Number(process.env.FJK_TASK_MAX_TURNS || '40')
+const DEFAULT_MAX_TURNS = Number(process.env.FJK_TASK_MAX_TURNS || '44')
 const DEFAULT_ISOLATION = (process.env.FJK_TASK_ISOLATION || 'worktree').toLowerCase()
 const DEFAULT_WORKSPACE = process.env.FJK_TASK_DEFAULT_WORKSPACE || 'D:\\pet-desp'
-const DEFAULT_MODE = process.env.FJK_TASK_PERMISSION_MODE || 'plan'
+const DEFAULT_MODE = 'plan' // Every invocation defaults to plan, regardless of historical permissions.
 const ALLOWED_ROOTS = (process.env.FJK_TASK_ALLOWED_ROOTS || '')
   .split(';')
   .map((s) => s.trim())
@@ -76,13 +80,13 @@ const ARGS_TEMPLATE = process.env.FJK_TASK_ARGS_JSON
 
 const TAIL_LIMIT = 8000
 const WAIT_LIMIT_SECONDS = 120
-const STATE_VERSION = 1
+const STATE_VERSION = 2
 const tasks = new Map()
 const waiters = new Map()
 let activeTaskId = null
 
 function stateFile(taskId) {
-  return path.join(LOG_DIR, `${taskId}.json`)
+  return path.join(LOG_DIR, `${validId(taskId)}.json`)
 }
 
 function pidAlive(pid) {
@@ -98,6 +102,7 @@ function pidAlive(pid) {
 function serializeTask(task) {
   return {
     v: STATE_VERSION,
+    ...Object.fromEntries(EXTRA_FIELDS.map(k => [k, task[k] ?? null])),
     id: task.id,
     status: task.status,
     permissionMode: task.permissionMode,
@@ -126,15 +131,7 @@ function serializeTask(task) {
 }
 
 function persistTask(task) {
-  try {
-    fs.mkdirSync(LOG_DIR, { recursive: true })
-    const file = stateFile(task.id)
-    const tmp = `${file}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(serializeTask(task)))
-    fs.renameSync(tmp, file)
-  } catch (error) {
-    log('persist failed:', error.message)
-  }
+  atomicJson(stateFile(task.id), serializeTask(task))
 }
 
 function schedulePersist(task) {
@@ -148,6 +145,10 @@ function schedulePersist(task) {
 
 function hydrateTask(raw) {
   const task = {
+    ...Object.fromEntries(EXTRA_FIELDS.map(k => [k, raw[k] ?? null])),
+    sessionState: raw.v >= 2 ? (raw.sessionState || 'unknown') : 'unknown',
+    rootTaskId: raw.rootTaskId || raw.id,
+    decoder: new StringDecoder('utf8'),
     id: raw.id,
     status: raw.status,
     permissionMode: raw.permissionMode,
@@ -179,7 +180,7 @@ function hydrateTask(raw) {
     pid: raw.pid ?? null,
   }
   // 进程已不在却还标 running：说明上次实例是崩掉/被重启的，记为中断，而不是假装还在跑
-  if (task.status === 'running' && !pidAlive(task.pid)) {
+  if (task.status === 'running' && !pidAlive(task.pid) && !pidAlive(task.workerPid)) {
     task.status = 'failed'
     task.reason = task.reason ?? 'interrupted'
     if (!task.endedAt) {
@@ -197,7 +198,7 @@ function loadTasks() {
       .readdirSync(LOG_DIR)
       .filter((name) => name.endsWith('.json'))
       .sort()
-      .slice(-200)
+
     for (const name of files) {
       try {
         const raw = JSON.parse(fs.readFileSync(path.join(LOG_DIR, name), 'utf8'))
@@ -215,32 +216,14 @@ function loadTasks() {
 
 function refreshFromDisk(task) {
   if (task.owned) return
-  try {
-    const raw = JSON.parse(fs.readFileSync(stateFile(task.id), 'utf8'))
-    Object.assign(task, {
-      status: raw.status,
-      exitCode: raw.exitCode ?? null,
-      signal: raw.signal ?? null,
-      reason: raw.reason ?? null,
-      usage: raw.usage ?? task.usage,
-      reportedCostUsd: raw.reportedCostUsd ?? null,
-      numTurns: raw.numTurns ?? null,
-      bytesOut: raw.bytesOut ?? 0,
-      bytesErr: raw.bytesErr ?? 0,
-      tail: raw.tail ?? task.tail,
-      endedAt: raw.endedAt ?? null,
-      endedAtMs: raw.endedAtMs ?? 0,
-      pid: raw.pid ?? task.pid,
-      worktree: raw.worktree ?? task.worktree,
-    })
-    if (task.status === 'running' && !pidAlive(task.pid)) {
-      task.status = 'failed'
-      task.reason = task.reason ?? 'interrupted'
-      task.endedAt = task.endedAt ?? nowIso()
-      task.endedAtMs = task.endedAtMs || Date.now()
-    }
-  } catch {
-    /* 文件还没写出来就用内存值 */
+  const raw = readTask(LOG_DIR, task.id)
+  Object.assign(task, hydrateTask(raw))
+  if (task.status === 'awaiting_approval') {
+    try {
+      const approval = approvalRecord(LOG_DIR,task)
+      task.approvalState = approval.decision
+      if (approval.decision === 'denied') task.status = 'denied'
+    } catch (e) { if (e.code !== 'APPROVAL_REQUIRED') throw e }
   }
 }
 
@@ -264,12 +247,12 @@ function nowIso() {
   return new Date().toISOString()
 }
 
-function estimateUsd(usage) {
+function estimateUsd(usage, prices = PRICE) {
   return (
-    (usage.inputTokens / 1e6) * PRICE.input +
-    (usage.outputTokens / 1e6) * PRICE.output +
-    (usage.cacheReadTokens / 1e6) * PRICE.cacheRead +
-    (usage.cacheWriteTokens / 1e6) * PRICE.cacheWrite
+    (usage.inputTokens / 1e6) * prices.input +
+    (usage.outputTokens / 1e6) * prices.output +
+    (usage.cacheReadTokens / 1e6) * prices.cacheRead +
+    (usage.cacheWriteTokens / 1e6) * prices.cacheWrite
   )
 }
 
@@ -281,8 +264,10 @@ function formatDuration(ms) {
 }
 
 function progressLine(task) {
+  if (task.status === 'awaiting_approval') return '⏸ 等待手机确认（本轮授权，5 分钟有效）'
+  if (task.status === 'starting') return '⏳ 正在启动已批准任务'
   const elapsed = formatDuration((task.endedAt ? task.endedAtMs : Date.now()) - task.startedAtMs)
-  const usd = estimateUsd(task.usage).toFixed(4)
+  const usd = estimateUsd(task.usage, task.runnerConfig?.price || PRICE).toFixed(4)
   const turns = task.numTurns ? ` · ${task.numTurns} 轮` : ''
   const branch = task.worktree ? ` · ${task.worktree.branch}` : ''
   if (task.status === 'running') {
@@ -315,9 +300,13 @@ function progressLine(task) {
 }
 
 function taskView(task) {
-  const estimated = estimateUsd(task.usage)
+  const estimated = estimateUsd(task.usage, task.runnerConfig?.price || PRICE)
   return {
     taskId: task.id,
+    ...Object.fromEntries(EXTRA_FIELDS.map(k => [k, task[k] ?? null])),
+    mayModifyFiles: task.permissionMode === 'acceptEdits',
+    actualCwd: task.worktree?.path || task.workFolder,
+    allowedTools: [],
     status: task.status,
     permissionMode: task.permissionMode,
     workFolder: task.workFolder,
@@ -360,7 +349,7 @@ function pushTail(task, text) {
 
 /** stream-json：逐行解析，抽取正文、工具名、usage、最终花费。 */
 function consumeStdout(task, chunk) {
-  const text = chunk.toString('utf8')
+  const text = task.decoder.write(chunk)
   appendRaw(task, 'stdout', text)
   task.stdoutBuffer += text
   let index
@@ -380,6 +369,35 @@ function handleStreamLine(task, line) {
     pushTail(task, line + '\n')
     return
   }
+
+  if (task.errorCode === 'SESSION_ID_MISMATCH') return
+  if ((event.type === 'system' && event.subtype === 'init') || event.type === 'result') {
+    if (typeof event.session_id === 'string' && event.session_id) {
+      task.observedSessionId = event.session_id
+      if (event.type === 'result') task.resultSessionId = event.session_id
+      else task.stdoutSessionId = event.session_id
+      const expected = task.resumeSessionId || task.sessionId
+      if (expected && expected !== event.session_id) {
+        task.errorCode = 'SESSION_ID_MISMATCH'
+        task.reason = 'SESSION_ID_MISMATCH'
+        task.sessionState = 'blocked'
+        persistTask(task) // Keep original binding; never replace it with a mismatching event.
+        killTree(task, task.reason)
+        return
+      }
+      task.sessionId = expected || event.session_id
+      task.sessionState = 'resumable'
+      persistTask(task) // Synchronous init persistence, even when budget termination yields no result.
+    }
+    if (event.type === 'system' && event.permissionMode && event.permissionMode !== task.permissionMode) {
+      task.errorCode = 'PERMISSION_MODE_MISMATCH'
+      task.reason = task.errorCode
+      persistTask(task)
+      killTree(task,task.reason)
+      return
+    }
+  }
+  if (event.type === 'result') task.resultSeen = true
 
   if (event.type === 'assistant' && event.message) {
     const message = event.message
@@ -420,7 +438,7 @@ function handleStreamLine(task, line) {
 function checkBudget(task) {
   if (!(task.budgetUsd > 0)) return
   if (task.status !== 'running') return
-  const estimated = estimateUsd(task.usage)
+  const estimated = estimateUsd(task.usage, task.runnerConfig?.price || PRICE)
   if (estimated > task.budgetUsd) {
     pushTail(task, `\n[budget] 估算 $${estimated.toFixed(4)} 超过上限 $${task.budgetUsd}，已中止\n`)
     task.reason = 'budget_exceeded'
@@ -449,22 +467,29 @@ function killTree(task, reason) {
 
 function finish(task, code, signal) {
   if (task.status !== 'running') return
-  task.status = code === 0 ? 'completed' : 'failed'
+  task.status = code === 0 && !task.reason ? 'completed' : 'failed'
   task.exitCode = code
   task.signal = signal ?? null
   task.endedAt = nowIso()
   task.endedAtMs = Date.now()
   if (task.timer) clearTimeout(task.timer)
+  if (task.controlTimer) clearInterval(task.controlTimer)
   if (activeTaskId === task.id) activeTaskId = null
   if (task.persistTimer) {
     clearTimeout(task.persistTimer)
     task.persistTimer = null
   }
+  if (task.resumeSessionId && task.status === 'failed' && !task.errorCode &&
+      /(?:no (?:conversation|session) found|(?:session|conversation).*(?:not found|does not exist|expired|deleted))/i.test(task.tail)) {
+    task.errorCode = 'SESSION_UNAVAILABLE'
+    task.reason = task.errorCode
+  }
+  if (task.status==='failed' && !task.errorCode) task.errorCode=({budget_exceeded:'BUDGET_EXCEEDED',timeout:'TIMEOUT',cancelled:'CANCELLED',max_turns:'MAX_TURNS'})[task.reason] || 'CLI_ERROR'
   persistTask(task)
   notifyWaiters(task)
   log(
     `task ${task.id} ${task.status} code=${code} turns=${task.numTurns ?? '?'} ` +
-      `usd≈${estimateUsd(task.usage).toFixed(4)}`,
+      `usd≈${estimateUsd(task.usage, task.runnerConfig?.price || PRICE).toFixed(4)}`,
   )
 }
 
@@ -482,181 +507,164 @@ function createWorktree(taskId, repo) {
   return { repo: root, path: dir, branch, base, createdAt: nowIso() }
 }
 
+/** Prepare only. All calls, including plan, require a fresh phone approval. */
 function startTask(args) {
   const prompt = typeof args?.prompt === 'string' ? args.prompt.trim() : ''
-  if (!prompt) throw new Error('prompt is required')
-
-  const requestedFolder = typeof args?.workFolder === 'string' ? args.workFolder.trim() : ''
-  const workFolder = requestedFolder || DEFAULT_WORKSPACE
-  if (!workFolder) throw new Error('workFolder is required when no default workspace is configured')
-  const resolved = path.resolve(workFolder)
-  if (!fs.existsSync(resolved)) throw new Error(`workFolder does not exist: ${resolved}`)
-  if (ALLOWED_ROOTS.length > 0) {
-    const normalized = resolved.toLowerCase()
-    const ok = ALLOWED_ROOTS.some((root) =>
-      normalized.startsWith(path.resolve(root).toLowerCase()),
-    )
-    if (!ok) throw new Error(`workFolder outside allowed roots: ${resolved}`)
+  if (!prompt) throw fault('INVALID_ARGUMENT','prompt is required')
+  if ('sessionId' in args || 'approved' in args || 'allowedTools' in args) throw fault('INVALID_ARGUMENT')
+  const prior = args.recoveryFromTaskId ? getTask(args.recoveryFromTaskId) : null
+  if (prior && (LIVE.has(prior.status) || prior.status === 'awaiting_approval')) throw fault('TASK_BUSY')
+  const workFolder = prior?.workFolder || args.workFolder?.trim() || DEFAULT_WORKSPACE
+  let resolved
+  try { resolved = fs.realpathSync(workFolder) } catch { throw fault('WORKSPACE_MISSING',`Missing workspace: ${workFolder}`) }
+  if (ALLOWED_ROOTS.length && !ALLOWED_ROOTS.some(root => {
+    const relative=path.relative(path.resolve(root),resolved)
+    return relative === '' || (!relative.startsWith('..'+path.sep) && relative !== '..' && !path.isAbsolute(relative))
+  })) throw fault('WORKSPACE_NOT_ALLOWED')
+  const mode = args.permissionMode || DEFAULT_MODE
+  if (!['plan','acceptEdits'].includes(mode)) throw fault('INVALID_PERMISSION_MODE')
+  const isolation = prior?.isolation || args.isolation || DEFAULT_ISOLATION
+  if (!['worktree','none'].includes(isolation)) throw fault('INVALID_ARGUMENT','invalid isolation')
+  for (const field of ['budgetUsd','maxTurns','timeoutSeconds']) {
+    if (args[field] !== undefined && (!Number.isFinite(args[field]) || args[field] < (field === 'budgetUsd' ? 0 : 1))) throw fault('INVALID_ARGUMENT',field)
   }
+  if (!process.env.FJK_APPROVAL_DEVICE_ID) throw fault('APPROVAL_DEVICE_UNCONFIGURED','Set FJK_APPROVAL_DEVICE_ID to the trusted phone device identity (not a credential).')
+  assertIdle()
+  const id = `task_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`
+  const task = hydrateTask({v:2,id,status:'awaiting_approval',prompt,permissionMode:mode,isolation,
+    workFolder:resolved,worktree: prior?.worktree || (isolation === 'worktree' ? createWorktree(id,resolved) : null),
+    startedAt:nowIso(),startedAtMs:Date.now(),createdAt:nowIso(),createdAtMs:Date.now(),
+    timeoutSeconds:Math.min(Math.round(args.timeoutSeconds ?? DEFAULT_TIMEOUT),MAX_TIMEOUT),
+    budgetUsd:args.budgetUsd ?? DEFAULT_BUDGET,maxTurns:Math.round(args.maxTurns ?? DEFAULT_MAX_TURNS),
+    configDir: prior?.configDir || path.resolve(process.env.CLAUDE_CONFIG_DIR || 'D:\\ClaudeData'),
+    rootTaskId:prior?.rootTaskId || id,parentTaskId:prior?.id || null,recoveryFromTaskId:prior?.id || null,
+    sessionState:'unknown',approvalState:'pending',approvalId:crypto.randomUUID(),
+    approvalDeviceId:process.env.FJK_APPROVAL_DEVICE_ID || null,
+    approvalExpiresAt:new Date(Date.now()+300000).toISOString(),requestVersion:1,
+    runnerConfig:{cliPath:CLi_PATH,argsTemplate:ARGS_TEMPLATE,price:PRICE},
+    logFile:path.join(LOG_DIR,`${id}.log`)})
+  if (prior && task.worktree && !fs.existsSync(task.worktree.path)) throw fault('WORKSPACE_MISSING')
+  task.requestDigest=digestTask(task)
+  persistTask(task); tasks.set(id,task)
+  return {...taskView(task),nextStep:'等待手机确认，然后调用 task_run(taskId)；批准不是聊天文字。'}
+}
 
-  const mode =
-    typeof args?.permissionMode === 'string' && args.permissionMode.trim()
-      ? args.permissionMode.trim()
-      : DEFAULT_MODE
-  if (!['plan', 'manual', 'auto', 'acceptEdits', 'bypassPermissions'].includes(mode)) {
-    throw new Error(`invalid permissionMode: ${mode}`)
-  }
-
-  const isolation =
-    typeof args?.isolation === 'string' && args.isolation.trim()
-      ? args.isolation.trim().toLowerCase()
-      : DEFAULT_ISOLATION
-  if (!['worktree', 'none'].includes(isolation)) throw new Error(`invalid isolation: ${isolation}`)
-
-  const requested = Number(args?.timeoutSeconds ?? DEFAULT_TIMEOUT)
-  const timeoutSeconds =
-    Number.isFinite(requested) && requested > 0 ? Math.min(Math.round(requested), MAX_TIMEOUT) : DEFAULT_TIMEOUT
-
-  const budgetRequested = args?.budgetUsd === undefined ? DEFAULT_BUDGET : Number(args.budgetUsd)
-  const budgetUsd = Number.isFinite(budgetRequested) && budgetRequested >= 0 ? budgetRequested : DEFAULT_BUDGET
-
-  const turnsRequested = args?.maxTurns === undefined ? DEFAULT_MAX_TURNS : Number(args.maxTurns)
-  const maxTurns =
-    Number.isFinite(turnsRequested) && turnsRequested > 0 ? Math.round(turnsRequested) : DEFAULT_MAX_TURNS
-
-  if (activeTaskId) {
-    throw Object.assign(new Error('TASK_BUSY: another task is running'), { code: 'TASK_BUSY' })
-  }
-
-  fs.mkdirSync(LOG_DIR, { recursive: true })
-  const id = `task_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`
-  const logFile = path.join(LOG_DIR, `${id}.log`)
-
-  let cwd = resolved
-  let worktree = null
-  if (isolation === 'worktree') {
-    try {
-      worktree = createWorktree(id, resolved)
-      cwd = worktree.path
-    } catch (error) {
-      throw new Error(`worktree isolation failed (set isolation:"none" to bypass): ${error.message}`)
-    }
-  }
-
-  const cliArgs = ARGS_TEMPLATE
-    ? ARGS_TEMPLATE.map((part) => (part === '{{prompt}}' ? prompt : part))
-    : [
-        '--permission-mode',
-        mode,
-        '-p',
-        prompt,
-        '--output-format',
-        'stream-json',
-        '--verbose',
-        '--max-turns',
-        String(maxTurns),
-      ]
-
-  fs.writeFileSync(
-    logFile,
-    `# task ${id}\n# started ${nowIso()}\n# cwd ${cwd}\n# mode ${mode}\n# isolation ${isolation}\n` +
-      `# timeout ${timeoutSeconds}s\n# budget $${budgetUsd}\n# maxTurns ${maxTurns}\n# cli ${CLi_PATH}\n` +
-      `# prompt:\n${prompt}\n# ---- stream ----\n`,
-  )
-
-  const task = {
-    id,
-    status: 'running',
-    permissionMode: mode,
-    isolation,
-    workFolder: resolved,
-    worktree,
-    startedAt: nowIso(),
-    startedAtMs: Date.now(),
-    endedAt: null,
-    endedAtMs: 0,
-    timeoutSeconds,
-    budgetUsd,
-    maxTurns,
-    exitCode: null,
-    signal: null,
-    reason: null,
-    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
-    reportedCostUsd: null,
-    numTurns: null,
-    bytesOut: 0,
-    bytesErr: 0,
-    tail: '',
-    stdoutBuffer: '',
-    logFile,
-    child: null,
-    timer: null,
-  }
-
-  const child = spawn(CLi_PATH, cliArgs, {
-    cwd,
-    shell: false,
-    windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  task.child = child
-
-  task.owned = true
-  child.stdout.on('data', (chunk) => { consumeStdout(task, chunk); schedulePersist(task) })
-  child.stderr.on('data', (chunk) => {
-    const text = chunk.toString('utf8')
-    appendRaw(task, 'stderr', text)
-    pushTail(task, text)
-    schedulePersist(task)
-  })
-  child.on('error', (error) => {
-    pushTail(task, `\n[spawn error] ${error.message}\n`)
-    task.reason = `spawn_error: ${error.message}`
-    finish(task, -1, null)
-  })
-  child.on('close', (code, signal) => {
-    if (task.stdoutBuffer.trim()) handleStreamLine(task, task.stdoutBuffer.trim())
-    finish(task, code, signal)
-  })
-
-  task.timer = setTimeout(() => {
-    if (task.status !== 'running') return
-    task.reason = 'timeout'
-    killTree(task, 'timeout')
-  }, timeoutSeconds * 1000)
-
-  tasks.set(id, task)
-  activeTaskId = id
+function assertIdle(exceptId) {
+  const live=allTasks(LOG_DIR).find(t=>t.id!==exceptId && LIVE.has(t.status) &&
+    (t.status==='starting' || pidAlive(t.pid) || pidAlive(t.workerPid)))
+  if(live) throw fault('TASK_BUSY',`TASK_BUSY: ${live.id}`)
+}
+function assertLatest(task) {
+  const descendants=allTasks(LOG_DIR).filter(t=>t.parentTaskId===task.id && !['cancelled','denied'].includes(t.status))
+  if(descendants.length) throw fault('STALE_TASK','Continue the latest task, or cancel the pending successor first.')
+}
+function continueTask(args) {
+  const parent=getTask(args.taskId)
+  if (parent.sessionState==='unknown' || !parent.sessionId) throw fault('SESSION_UNKNOWN')
+  if (parent.sessionState==='closed') throw fault('SESSION_CLOSED')
+  if (parent.sessionState==='blocked') throw fault('SESSION_ID_MISMATCH')
+  if (LIVE.has(parent.status) || parent.status==='awaiting_approval') throw fault('TASK_BUSY')
+  assertLatest(parent)
+  const cwd=parent.worktree?.path || parent.workFolder
+  if(!fs.existsSync(cwd)) throw fault('WORKSPACE_MISSING')
+  // startTask's recovery path shares the original directory and resets all per-run permissions/budget.
+  const prepared=startTask({...args,recoveryFromTaskId:parent.id})
+  const task=getTask(prepared.taskId)
+  task.recoveryFromTaskId=null
+  task.resumeSessionId=parent.sessionId
+  task.sessionId=parent.sessionId
+  task.sessionState='resumable'
+  task.configDir=parent.configDir
+  task.requestDigest=digestTask(task)
   persistTask(task)
-
-  if (tasks.size > 50) {
-    for (const [key, value] of tasks) {
-      if (value.status !== 'running' && tasks.size > 50) tasks.delete(key)
-      else break
+  return {...taskView(task),nextStep:prepared.nextStep}
+}
+function buildCliArgs(task) {
+  const base=['--permission-mode',task.permissionMode,'-p',task.prompt,'--output-format','stream-json','--verbose','--max-turns',String(task.maxTurns)]
+  if(task.resumeSessionId) base.push(`--resume=${task.resumeSessionId}`)
+  // Templates are test-only and can embed the exact production args via {{cliArgs}}.
+  const template=task.runnerConfig?.argsTemplate ?? ARGS_TEMPLATE
+  return template ? template.flatMap(part => part==='{{cliArgs}}' ? base : [part==='{{prompt}}'?task.prompt:part]) : base
+}
+async function runTask(args) {
+  let task
+  withLock(LOG_DIR,()=>{
+    task=getTask(args.taskId)
+    if(task.approvalState==='consumed' || LIVE.has(task.status) || ['completed','failed'].includes(task.status)) return
+    if(task.status!=='awaiting_approval') throw fault('APPROVAL_NOT_PENDING')
+    assertIdle(task.id)
+    if(task.parentTaskId) {
+      const parent=getTask(task.parentTaskId)
+      const other=allTasks(LOG_DIR).find(t=>t.parentTaskId===parent.id && t.id!==task.id && !['cancelled','denied'].includes(t.status))
+      if(other || parent.sessionState==='closed') throw fault('STALE_TASK')
     }
+    if(!fs.existsSync(task.worktree?.path || task.workFolder)) throw fault('WORKSPACE_MISSING')
+    const approval=consumeApproval(LOG_DIR,task)
+    task.approvalState='consumed';task.approvedDeviceId=approval.deviceId
+    task.status='starting'
+    persistTask(task) // Consumed before launch; a crash in this window never auto-replays.
+    const worker=spawn(process.execPath,[fileURLToPath(import.meta.url),'--worker-task',task.id],{
+      env:process.env,stdio:'ignore',detached:true,windowsHide:true})
+    task.workerPid=worker.pid || null
+    worker.on('error',e=>{
+      const raw=readTask(LOG_DIR,task.id)
+      if(raw.status==='starting') {raw.status='failed';raw.errorCode='SPAWN_FAILED';raw.reason=e.message;atomicJson(stateFile(task.id),raw)}
+    })
+    persistTask(task)
+    worker.unref()
+  })
+  const deadline=Date.now()+3000
+  while(task.status==='starting' && Date.now()<deadline) {
+    await new Promise(r=>setTimeout(r,25));refreshFromDisk(task)
   }
-
-  log(`task ${id} started pid=${child.pid} mode=${mode} isolation=${isolation} cwd=${cwd}`)
-  return {
-    ...taskView(task),
-    nextStep:
-      '进度可见性：本任务在后台跑。现在调用 task_wait(taskId) 拿一行 progressLine 并原样回复用户，' +
-      '然后继续 task_wait，直到 status 不是 running；进度行不是最终答复。',
-  }
+  return {...taskView(task),nextStep:'调用 task_wait(taskId) 获取进度；进度行不是最终答复。'}
+}
+function spawnTask(task) {
+  const {id,prompt,permissionMode:mode,isolation,timeoutSeconds,budgetUsd,maxTurns}=task
+  const cwd=task.worktree?.path || task.workFolder
+  if(!fs.existsSync(cwd)) throw fault('WORKSPACE_MISSING')
+  const cliArgs=buildCliArgs(task)
+  task.executionStartedAt=nowIso();task.executionStartedAtMs=Date.now()
+  task.startedAt=task.executionStartedAt;task.startedAtMs=task.executionStartedAtMs
+  task.status='running';task.owned=true;task.decoder=new StringDecoder('utf8')
+  fs.writeFileSync(task.logFile,`# task ${id}\n# cwd ${cwd}\n# mode ${mode}\n# budget $${budgetUsd}\n# prompt:\n${prompt}\n`)
+  const child=spawn(task.runnerConfig?.cliPath || CLi_PATH,cliArgs,{cwd,shell:false,detached:process.platform!=='win32',windowsHide:true,
+    env:{...process.env,CLAUDE_CONFIG_DIR:task.configDir},stdio:['ignore','pipe','pipe']})
+  task.child=child;task.pid=child.pid;activeTaskId=id
+  persistTask(task)
+  child.stdout.on('data',chunk=>{consumeStdout(task,chunk);schedulePersist(task)})
+  child.stderr.on('data',chunk=>{const text=chunk.toString('utf8');appendRaw(task,'stderr',text);pushTail(task,text);schedulePersist(task)})
+  child.on('error',error=>{pushTail(task,error.message);task.errorCode='SPAWN_FAILED';task.reason='spawn_error';finish(task,-1,null)})
+  child.on('close',(code,signal)=>{
+    task.stdoutBuffer+=task.decoder.end()
+    if(task.stdoutBuffer.trim()) handleStreamLine(task,task.stdoutBuffer.trim())
+    task.stdoutBuffer=''
+    finish(task,code,signal)
+  })
+  task.controlTimer=setInterval(()=>{
+    try {
+      const control=JSON.parse(fs.readFileSync(path.join(LOG_DIR,'controls',task.id+'.cancel.json'),'utf8'))
+      if(control.workerPid===process.pid && task.status==='running') {task.reason='cancelled';killTree(task,'cancelled')}
+    } catch(e) {if(e.code!=='ENOENT') log('control read failed',e.message)}
+  },200)
+  task.timer=setTimeout(()=>{if(task.status==='running'){task.reason='timeout';killTree(task,'timeout')}},timeoutSeconds*1000)
+  return taskView(task)
 }
 
 function getTask(taskId) {
-  const task = tasks.get(taskId)
-  if (!task) throw new Error(`unknown taskId: ${taskId}`)
+  validId(taskId)
+  let task=tasks.get(taskId)
+  if(!task) {task=hydrateTask(readTask(LOG_DIR,taskId));tasks.set(taskId,task)}
+  refreshFromDisk(task)
   return task
 }
 
 async function awaitTask(task, waitSeconds) {
   if (!(waitSeconds > 0)) return
   const deadline = Date.now() + waitSeconds * 1000
-  while (task.status === 'running' && Date.now() < deadline) {
+  while (LIVE.has(task.status) && Date.now() < deadline) {
     refreshFromDisk(task)
-    if (task.status !== 'running') return
+    if (!LIVE.has(task.status)) return
     await new Promise((resolve) => setTimeout(resolve, 400))
   }
 }
@@ -669,11 +677,14 @@ async function statusTask(args) {
   const waitSeconds =
     Number.isFinite(requested) && requested >= 0 ? Math.min(Math.round(requested), WAIT_LIMIT_SECONDS) : 60
 
+  refreshFromDisk(task)
   await awaitTask(task, waitSeconds)
   return {
     ...taskView(task),
     nextStep:
-      task.status === 'running'
+      task.status === 'awaiting_approval' ? '等待手机批准；批准落盘后调用 task_run。' :
+      task.status === 'denied' ? '手机已拒绝，本请求不会执行。' :
+      LIVE.has(task.status)
         ? '还在跑：把 progressLine 原样回一行给用户，然后立刻再调用 task_status（它会继续等），不要结束回合。'
         : '已结束：把 progressLine 回给用户并总结结果；有 worktree 时按需 task_cleanup。',
   }
@@ -689,11 +700,14 @@ async function waitTask(args) {
       ? Math.min(Math.round(requested), WAIT_LIMIT_SECONDS)
       : 110
 
+  refreshFromDisk(task)
   await awaitTask(task, waitSeconds)
   return {
     ...taskView(task),
     nextStep:
-      task.status === 'running'
+      task.status === 'awaiting_approval' ? '等待手机批准；批准落盘后调用 task_run。' :
+      task.status === 'denied' ? '手机已拒绝，本请求不会执行。' :
+      LIVE.has(task.status)
         ? '还在跑：把 progressLine 原样回一行给用户，然后继续调用 task_wait。'
         : '已结束：把 progressLine 回给用户，总结结果；若有 worktree，按需 task_cleanup。',
   }
@@ -721,20 +735,18 @@ function killPid(pid) {
 }
 
 function cancelTask(args) {
-  const taskId = typeof args?.taskId === 'string' ? args.taskId : ''
-  if (!taskId) throw new Error('taskId is required')
-  const task = getTask(taskId)
-  if (task.status === 'running') {
-    task.reason = 'cancelled'
-    if (task.owned) {
-      killTree(task, 'cancelled')
-    } else {
-      killPid(task.pid)
-      task.status = 'failed'
-      task.endedAt = nowIso()
-      task.endedAtMs = Date.now()
-      persistTask(task)
+  const task=getTask(args.taskId)
+  if (task.status==='awaiting_approval' || task.status==='denied' || task.status==='starting') {
+    if(task.workerPid && pidAlive(task.workerPid)) throw fault('TASK_STARTING','Retry cancellation after worker starts.')
+    task.status='cancelled';task.reason='cancelled';task.approvalState='cancelled'
+    task.endedAt=nowIso();task.endedAtMs=Date.now();persistTask(task)
+  } else if(task.status==='running') {
+    if(task.owned) {task.reason='cancelled';killTree(task,'cancelled')}
+    else if(pidAlive(task.workerPid)) {
+      atomicJson(path.join(LOG_DIR,'controls',task.id+'.cancel.json'),{taskId:task.id,workerPid:task.workerPid,requestedAt:nowIso()})
+      task.reason='cancelled' // Do not overwrite the worker-owned task snapshot.
     }
+    else {throw fault('PROCESS_IDENTITY_UNVERIFIED','Worker is gone; inspect the CLI process before any manual termination. PID alone is insufficient.')} 
   }
   return taskView(task)
 }
@@ -743,7 +755,13 @@ function cleanupTask(args) {
   const taskId = typeof args?.taskId === 'string' ? args.taskId : ''
   if (!taskId) throw new Error('taskId is required')
   const task = getTask(taskId)
-  if (task.status === 'running') throw new Error('task still running; cancel it first')
+  const family=allTasks(LOG_DIR).filter(t=>(t.rootTaskId || t.id)===(task.rootTaskId || task.id))
+  if(family.some(t=>LIVE.has(hydrateTask(t).status) || t.status==='awaiting_approval')) throw fault('TASK_BUSY')
+  if(args.endSession===true) {
+    for(const raw of family) {const closed=hydrateTask(raw);closed.sessionState='closed';persistTask(closed)}
+    task.sessionState='closed'
+  }
+  if(family.some(t=>t.sessionId && t.sessionState!=='closed') && !args.endSession) throw fault('SESSION_ACTIVE','Use task_cleanup(taskId,endSession:true) to explicitly close this session family.')
 
   const result = { taskId, removed: false, keptBranch: null, deletedBranch: null, reason: null }
   if (!task.worktree) {
@@ -776,6 +794,8 @@ function cleanupTask(args) {
 }
 
 function listTasks() {
+  loadTasks()
+  for(const task of tasks.values()) refreshFromDisk(task)
   const items = [...tasks.values()].map((task) => ({
     taskId: task.id,
     status: task.status,
@@ -783,7 +803,7 @@ function listTasks() {
     elapsedMs: (task.endedAt ? task.endedAtMs : Date.now()) - task.startedAtMs,
     workFolder: task.workFolder,
     worktreeBranch: task.worktree?.branch ?? null,
-    usd: Number(estimateUsd(task.usage).toFixed(4)),
+    usd: Number(estimateUsd(task.usage, task.runnerConfig?.price || PRICE).toFixed(4)),
     reason: task.reason ?? null,
   }))
   return { count: items.length, tasks: items, activeTaskId }
@@ -793,10 +813,11 @@ const TOOLS = [
   {
     name: 'task_start',
     description:
-      'Start a background Claude Code task in an isolated git worktree and return a taskId immediately. Poll with task_status; stop with task_cancel. One task at a time.',
+      'Prepare a Claude Code task. Returns awaiting_approval without spawning. Phone approves, then call task_run. Every run has a fresh approval.',
     inputSchema: {
       type: 'object',
       properties: {
+        recoveryFromTaskId: {type:'string',description:'Explicit fresh-session recovery in the retained workspace; history is not restored.'},
         prompt: { type: 'string', description: 'Full natural-language instruction for the worker.' },
         workFolder: {
           type: 'string',
@@ -805,8 +826,8 @@ const TOOLS = [
         },
         permissionMode: {
           type: 'string',
-          enum: ['plan', 'manual', 'auto', 'acceptEdits', 'bypassPermissions'],
-          description: 'Defaults to plan (read-only).',
+          enum: ['plan', 'acceptEdits'],
+          description: 'Defaults to plan; every run requires phone approval.',
         },
         isolation: {
           type: 'string',
@@ -815,7 +836,7 @@ const TOOLS = [
         },
         timeoutSeconds: { type: 'number', description: 'Hard timeout; default 900.' },
         budgetUsd: { type: 'number', description: 'Estimated USD cap; job is killed when exceeded. 0 = unlimited.' },
-        maxTurns: { type: 'number', description: 'Claude Code --max-turns cap; default 40.' },
+        maxTurns: { type: 'number', description: 'Claude Code --max-turns cap; default 44.' },
       },
       required: ['prompt'],
     },
@@ -860,19 +881,22 @@ const TOOLS = [
   },
   {
     name: 'task_cleanup',
-    description: 'Remove the task worktree after review. The branch is kept so no commit is lost.',
+    description: 'After review, explicitly end the session with endSession:true before cleanup. Removes the worktree forcibly; retains branches that contain new commits.',
     inputSchema: {
       type: 'object',
-      properties: { taskId: { type: 'string' } },
+      properties: { taskId: { type: 'string' }, endSession: {type:'boolean',description:'Explicitly close session family before deleting its worktree.'} },
       required: ['taskId'],
     },
   },
   {
     name: 'task_list',
-    description: 'List tasks known to this MCP process (memory only).',
+    description: 'List persisted tasks, including previous MCP instances.',
     inputSchema: { type: 'object', properties: {} },
   },
 ]
+
+TOOLS.push({name:'task_run',description:'Run a task only after a trusted phone approval is persisted. Idempotent; never approves.',inputSchema:{type:'object',properties:{taskId:{type:'string'}},required:['taskId'],additionalProperties:false}})
+TOOLS.push({name:'task_continue',description:'Prepare next turn in the latest task session and original workspace. Requires fresh phone approval; defaults plan.',inputSchema:{type:'object',properties:{taskId:{type:'string'},prompt:{type:'string'},permissionMode:{type:'string',enum:['plan','acceptEdits']},budgetUsd:{type:'number',minimum:0},maxTurns:{type:'integer',minimum:1},timeoutSeconds:{type:'number',minimum:1}},required:['taskId','prompt'],additionalProperties:false}})
 
 function send(message) {
   process.stdout.write(JSON.stringify(message) + '\n')
@@ -891,11 +915,13 @@ async function handleToolCall(id, params) {
   const args = params?.arguments ?? {}
   try {
     let payload
-    if (name === 'task_start') payload = startTask(args)
+    if (name === 'task_start') payload = withLock(LOG_DIR,()=>startTask(args))
+    else if (name === 'task_continue') payload = withLock(LOG_DIR,()=>continueTask(args))
+    else if (name === 'task_run') payload = await runTask(args)
     else if (name === 'task_status') payload = await statusTask(args)
     else if (name === 'task_wait') payload = await waitTask(args)
-    else if (name === 'task_cancel') payload = cancelTask(args)
-    else if (name === 'task_cleanup') payload = cleanupTask(args)
+    else if (name === 'task_cancel') payload = withLock(LOG_DIR,()=>cancelTask(args))
+    else if (name === 'task_cleanup') payload = withLock(LOG_DIR,()=>cleanupTask(args))
     else if (name === 'task_list') payload = listTasks()
     else throw new Error(`unknown tool: ${name}`)
     ok(id, { content: [{ type: 'text', text: JSON.stringify(payload) }], isError: false })
@@ -933,39 +959,35 @@ function handle(message) {
   if (id !== undefined) fail(id, -32601, `method not found: ${method}`)
 }
 
-const rl = readline.createInterface({ input: process.stdin })
-rl.on('line', (line) => {
-  const text = line.trim()
-  if (!text) return
-  let message
+const workerIndex=process.argv.indexOf('--worker-task')
+const runIndex=process.argv.indexOf('--run-task')
+if(workerIndex>=0) {
   try {
-    message = JSON.parse(text)
-  } catch {
-    log('bad json line')
-    return
+    const workerTaskId=process.argv[workerIndex+1]
+    let raw=readTask(LOG_DIR,workerTaskId)
+    const deadline=Date.now()+5000
+    while(!raw.workerPid && Date.now()<deadline) {await new Promise(r=>setTimeout(r,20));raw=readTask(LOG_DIR,workerTaskId)}
+    const task=hydrateTask(raw)
+    if(task.status!=='starting' || task.approvalState!=='consumed' || task.workerPid!==process.pid) throw fault('WORKER_NOT_ADMITTED')
+    tasks.set(task.id,task)
+    process.on('SIGTERM',()=>{task.reason='cancelled';killTree(task,'cancelled')})
+    process.on('SIGINT',()=>{task.reason='cancelled';killTree(task,'cancelled')})
+    spawnTask(task)
+  } catch(e) {
+    try { const task=hydrateTask(readTask(LOG_DIR,process.argv[workerIndex+1]));task.status='failed';task.errorCode=e.code||'WORKER_FAILED';task.reason=e.message;persistTask(task) } catch {}
+    log(e);process.exitCode=1
   }
-  handle(message)
-})
-
-function shutdown() {
-  for (const task of tasks.values()) {
-    if (task.status !== 'running') continue
-    if (task.owned) {
-      task.reason = task.reason ?? 'server_shutdown'
-      persistTask(task)
-      killTree(task, 'server_shutdown')
-    }
+} else if(runIndex>=0) {
+  try {console.log(JSON.stringify(await runTask({taskId:process.argv[runIndex+1]})))}
+  catch(e) {console.log(JSON.stringify({code:e.code||'ERROR',error:e.message}));process.exitCode=1}
+} else {
+  const rl=readline.createInterface({input:process.stdin})
+  rl.on('line',line=>{try {const value=line.trim();if(value) handle(JSON.parse(value))}catch(e){log('bad json line',e.message)}})
+  function shutdown() {
+    // Workers own execution/timeouts/budget and survive MCP restarts. Never kill them here.
+    rl.close();process.exit(0)
   }
-  process.exit(0)
+  process.on('SIGINT',shutdown);process.on('SIGTERM',shutdown);process.stdin.on('end',shutdown)
+  loadTasks()
+  log(`ready v=${SERVER_VERSION} cli=${CLi_PATH} logDir=${LOG_DIR}`)
 }
-
-process.on('SIGINT', shutdown)
-process.on('SIGTERM', shutdown)
-process.stdin.on('end', shutdown)
-
-loadTasks()
-
-log(
-  `ready cli=${CLi_PATH} mode=${DEFAULT_MODE} isolation=${DEFAULT_ISOLATION} ` +
-    `budget=$${DEFAULT_BUDGET} maxTurns=${DEFAULT_MAX_TURNS} logDir=${LOG_DIR}`,
-)

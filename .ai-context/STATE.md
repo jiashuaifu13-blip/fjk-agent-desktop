@@ -778,6 +778,28 @@ ROUND_ACCEPTANCE-2026-12-08（阶段验收：已达成项逐条跑证据）:
   清理后 `git status` 干净、只剩主工作树。→ 说明 cleanup 现在靠手动，需要自动清理策略。
 - 本轮花费：1 次 agent 回合 + 1 次 CLI（≈0.01 USD）。
 
+ROUND_SPRINT1-LANDING（2026-12-08 晚，Sprint1 v0.3.0 落地 + 插件宿主适配 + 验收）:
+- 交付目录 `D:\pet-deepseek-temp\优化1-原生claude调用不回扣`；`SHA256SUMS.txt` 11 项全部匹配；基线 HEAD `44370e4`、工作区干净。
+- 落地：`extensions/fjk-approval/{dist/task-store.mjs,dist/index.js,package.json,package.typescript.json,openclaw.plugin.json,ts/index.ts,README.md}`、
+  `tools/fjk-task-mcp/server.mjs`（v0.3.0）、`tools/fjk-task-mcp/test-client.mjs`（98 项）。
+- 离线测试（Windows / Node v26.13.1）：`node --check` 四个入口 PASS；`node tools/fjk-task-mcp/test-client.mjs`
+  **PASS 98 / FAIL 0 / exit 0**。
+- 插件：采用**纯 JS**（TS 未启用）。只放目录不会被发现；必须 `plugins.entries.fjk-approval` + `plugins.allow`
+  （否则 `Plugin not found` / 不可信警告）。加配置后网关**热重载**即 `Plugin replacement applied: fjk-approval`，
+  `openclaw plugins list` 显示 enabled（trust=record-missing）。
+- **宿主契约实测（纠正交付假设）**：宿主没有 `invocationSource` / `requesterDeviceId`；
+  可信字段是 `context.runId`（Agent 回合有、直接 RPC 没有）+ `context.approvalReviewerDeviceIds`
+  （来自签名 `connect.device`：gateway `tools.invoke` 把 `i.connect.device.id` → `approvalReviewerDeviceId` → `[ids]`）。
+  `dist/index.js::trustedDevice()` 已按此改写，仍 fail-closed。
+- 验证：`tools.invoke` 三个工具均可达；无设备身份 → `AUTH_CONTEXT_UNAVAILABLE (count=0)`；
+  **Agent 回合直接调 `fjk_task_approve` → `AUTH_CONTEXT_UNAVAILABLE (runId present)`**（已实测）。
+- 生命周期冒烟（假 CLI，免费）：`task_start`=awaiting_approval/spawn 0 → `task_run`=APPROVAL_REQUIRED/spawn 0 →
+  store 批准 → `task_run` running → 重放不增加 → completed exit 0，spawn 总数 1。
+- **阻塞（未通过）**：Android 客户端 connect 不带签名 `device`，宿主机拿不到手机设备身份，
+  真实手机批准必然 `DEVICE_MISMATCH`/`AUTH_CONTEXT_UNAVAILABLE` → **手机批准链路本轮未通过**。
+  另未验证：worker 跨网关重启存活、真实 CLI 的 `--resume` 集成、HTTP `/tools/invoke` 路径。
+- 配置备份：`~/.openclaw/openclaw.json.bak-fjkapproval-20261208-200726`；改动为增量合并（plugins.allow / plugins.entries / tools.alsoAllow）。
+- 本轮按要求**不推送**。
 STAGE_REMAINING（此阶段还差什么，按依赖排序）:
 1. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
    手机端入口的中继回传未单独验证（同一 Agent 会话，只差中继一段）。

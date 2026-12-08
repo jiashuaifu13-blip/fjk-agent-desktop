@@ -1,0 +1,20 @@
+{
+  "id": "fjk-approval",
+  "name": "FJK Task Approval",
+  "version": "0.3.0",
+  "description": "Per-run phone approval with disk-backed one-time consumption",
+  "activation": {"onStartup": true},
+  "contracts": {"tools": ["fjk_task_approve", "fjk_task_deny", "fjk_task_run"]},
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "logDir": {"type": "string"},
+      "serverPath": {"type": "string"},
+      "deviceId": {"type": "string"},
+      "deviceContextPath": {"type": "string"},
+      "sourceContextPath": {"type": "string"},
+      "directInvocationSources": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+    }
+  }
+}

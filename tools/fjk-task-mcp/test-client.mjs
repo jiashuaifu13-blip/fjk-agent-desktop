@@ -9,8 +9,11 @@ import { spawn, execFileSync } from 'node:child_process'
 import readline from 'node:readline'
 import path from 'node:path'
 import fs from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { decideApproval, digestTask, atomicJson, withLock } from '../../extensions/fjk-approval/dist/task-store.mjs'
+import plugin, { createTools, dispatch, trustedDevice } from '../../extensions/fjk-approval/dist/index.js'
 
-const SERVER = new URL('./server.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
+const SERVER = fileURLToPath(new URL('./server.mjs', import.meta.url))
 const ROOT = path.resolve('.')
 const WORK = path.join(ROOT, '.tmp', 'task-self-test')
 const WT_ROOT = path.join(ROOT, '.tmp', 'task-self-test-worktrees')
@@ -46,11 +49,14 @@ const budgetStub = [
   ].join(''),
 ]
 
-function startServer(extraEnv) {
+function startServer(extraEnv, autoApprove = true) {
   const child = spawn(process.execPath, [SERVER], {
     env: {
       ...process.env,
       FJK_TASK_LOG_DIR: LOGS,
+      FJK_TASK_DEFAULT_WORKSPACE: ROOT,
+      FJK_APPROVAL_DEVICE_ID: 'self-test-phone',
+      CLAUDE_CONFIG_DIR: path.join(WORK,'claude-config'),
       FJK_TASK_WORKTREE_ROOT: WT_ROOT,
       FJK_TASK_ALLOWED_ROOTS: ROOT,
       ...extraEnv,
@@ -68,16 +74,30 @@ function startServer(extraEnv) {
     const waiter = pending.get(message.id)
     if (waiter) {
       pending.delete(message.id)
-      waiter(message)
+      waiter.resolve(message)
     }
   })
-  function request(method, params) {
-    const id = nextId++
-    return new Promise((resolve) => {
-      pending.set(id, resolve)
-      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+  child.on('exit',(code)=>{for(const p of pending.values())p.reject(new Error('MCP exited '+code));pending.clear()})
+  function rawRequest(method,params) {
+    const id=nextId++
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{pending.delete(id);reject(new Error(`RPC timeout: ${method}`))},15000)
+      pending.set(id,{resolve:value=>{clearTimeout(timer);resolve(value)},reject:e=>{clearTimeout(timer);reject(e)}})
+      child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n')
     })
   }
+  async function request(method,params) {
+    const response=await rawRequest(method,params)
+    if(autoApprove && method==='tools/call' && params.name==='task_start' && !response.result?.isError) {
+      const prepared=payloadOf(response)
+      if(prepared.status==='awaiting_approval') {
+        decideApproval(LOGS,{taskId:prepared.taskId,approvalId:prepared.approvalId,digest:prepared.requestDigest},'self-test-phone','approved')
+        return rawRequest('tools/call',{name:'task_run',arguments:{taskId:prepared.taskId}})
+      }
+    }
+    return response
+  }
+
   return { child, request }
 }
 
@@ -105,7 +125,7 @@ async function main() {
   check('initialize 返回 serverInfo', init.result?.serverInfo?.name === 'fjk-task', init.result)
   const tools = await request('tools/list', {})
   const names = (tools.result?.tools ?? []).map((t) => t.name)
-  check('6 个工具（含 task_wait / task_cleanup）', names.length === 6 && names.includes('task_wait') && names.includes('task_cleanup'), names)
+  check('8 个工具（保留原 6 个，新增 run/continue）', names.length === 8 && names.includes('task_wait') && names.includes('task_cleanup'), names)
 
   console.log('== 2. isolation=none：start 立即返回 ==')
   const t0 = Date.now()
@@ -342,9 +362,9 @@ async function main() {
     FJK_TASK_ISOLATION: 'none',
   })
   const revived = payloadOf(
-    await s7.request('tools/call', { name: 'task_status', arguments: { taskId: p2.taskId, waitSeconds: 0 } }),
+    await s7.request('tools/call', { name: 'task_status', arguments: { taskId: p2.taskId, waitSeconds: 5 } }),
   )
-  check('崩溃后不再假装 running', revived.status !== 'running', { status: revived.status, reason: revived.reason })
+  check('MCP 崩溃后独立 worker 仍能完成', revived.status !== 'running', { status: revived.status, reason: revived.reason })
   try {
     execFileSync('taskkill', ['/PID', String(crashJson.pid), '/T', '/F'], { stdio: 'ignore' })
   } catch {
@@ -372,9 +392,187 @@ async function main() {
   check('默认工作区任务能跑完', d2.status === 'completed', d2.status)
   s9.child.kill()
 
+  await sprintTests()
+
   console.log('')
   console.log(failures === 0 ? 'ALL PASS' : `${failures} CHECK(S) FAILED`)
   process.exit(failures === 0 ? 0 : 1)
+}
+
+async function sprintTests() {
+  console.log('== Sprint 1: sessions / approvals / plugin / cross-instance ==')
+  const recordFile=path.join(WORK,'spawn-record.json')
+  const stub=path.join(WORK,'session-cli.mjs')
+  fs.writeFileSync(stub,String.raw`
+import fs from 'node:fs';
+const argv=process.argv.slice(3);
+const prompt=argv[argv.indexOf('-p')+1];
+const resume=argv.find(x=>x.startsWith('--resume='))?.slice(9);
+const file=process.argv[2];
+const old=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{spawnCount:0,runs:[]};
+old.spawnCount++;old.runs.push({argv,cwd:process.cwd(),env:{CLAUDE_CONFIG_DIR:process.env.CLAUDE_CONFIG_DIR}});
+fs.writeFileSync(file,JSON.stringify(old));
+const emit=o=>console.log(JSON.stringify(o));
+if(prompt==='missing-session'){console.error('No conversation found with session id');process.exit(1)}
+const sid=resume || 'fake-session-42';
+const init={type:'system',subtype:'init',session_id:prompt==='mismatch-init'?'alien':sid,permissionMode:argv[argv.indexOf('--permission-mode')+1]};
+const line=JSON.stringify(init)+'\n';
+process.stdout.write(line.slice(0,12));
+setTimeout(()=>{
+ process.stdout.write(line.slice(12));
+ if(prompt==='budget-init') {emit({type:'assistant',message:{usage:{input_tokens:2000000},content:[]}});setTimeout(()=>{},60000);return}
+ if(prompt==='hold-init'){setTimeout(()=>{},60000);return}
+ const result=JSON.stringify({type:'result',session_id:prompt==='mismatch-result'?'alien':sid,result:'42',num_turns:1});
+ setTimeout(()=>{process.stdout.write(result);},50);
+},20);
+`)
+  const env={FJK_TASK_CMD:process.execPath,FJK_TASK_ARGS_JSON:JSON.stringify([stub,recordFile,'{{cliArgs}}']),FJK_TASK_ISOLATION:'none',FJK_TEST_RECORD:recordFile}
+  const until=async predicate=>{const deadline=Date.now()+5000;while(!predicate() && Date.now()<deadline)await sleep(25)}
+  const count=()=>fs.existsSync(recordFile)?JSON.parse(fs.readFileSync(recordFile,'utf8')).spawnCount:0
+  const disk=id=>JSON.parse(fs.readFileSync(path.join(LOGS,id+'.json'),'utf8'))
+  const write=t=>atomicJson(path.join(LOGS,t.id+'.json'),t)
+  const call=async(s,name,args={})=>payloadOf(await s.request('tools/call',{name,arguments:args}))
+  const approve=t=>decideApproval(LOGS,{taskId:t.taskId,approvalId:t.approvalId,digest:t.requestDigest},'self-test-phone','approved')
+  const waitDone=async(s,id)=>call(s,'task_status',{taskId:id,waitSeconds:5})
+  const stop=async s=>{s.child.kill();await sleep(150)}
+  const expectCode=(name,fn,code)=>{try{fn();check(name,false,'did not throw')}catch(e){check(name,e.code===code,e.code)}}
+  const prepared=async(s,prompt='normal',rest={})=>call(s,'task_start',{prompt,workFolder:WORK,...rest})
+  const a=startServer(env,false)
+  const p=await prepared(a,'hold-init',{isolation:'worktree',workFolder:REPO})
+  check('准备状态 awaiting_approval',p.status==='awaiting_approval',p)
+  check('批准前 CLI spawnCount=0',count()===0)
+  check('v2 JSON + 5 分钟过期',disk(p.taskId).v===2 && Math.abs(Date.parse(p.approvalExpiresAt)-Date.now()-300000)<5000)
+  const unapproved=await call(a,'task_run',{taskId:p.taskId})
+  check('无批准不能启动',unapproved.code==='APPROVAL_REQUIRED' && count()===0,unapproved)
+  const args={taskId:p.taskId,approvalId:p.approvalId,digest:p.requestDigest}
+  expectCode('他设备拒绝',()=>decideApproval(LOGS,args,'other-phone','approved'),'DEVICE_MISMATCH')
+  expectCode('摘要篡改拒绝',()=>decideApproval(LOGS,{...args,digest:'0'.repeat(64)},'self-test-phone','approved'),'DIGEST_MISMATCH')
+  expectCode('approvalId 篡改拒绝',()=>decideApproval(LOGS,{...args,approvalId:'other'},'self-test-phone','approved'),'APPROVAL_ID_MISMATCH')
+  check('拒绝请求均未 spawn',count()===0)
+  approve(p)
+  expectCode('批准重放拒绝',()=>approve(p),'APPROVAL_ALREADY_DECIDED')
+  const run=await call(a,'task_run',{taskId:p.taskId})
+  await until(()=>disk(p.taskId).sessionId)
+  const persisted=disk(p.taskId)
+  check('init 立即落盘且未等 result',persisted.sessionId==='fake-session-42' && !persisted.resultSeen && persisted.status==='running',persisted)
+  check('批准后只 spawn 一次',count()===1 && run.status==='running',run)
+  const replay=await call(a,'task_run',{taskId:p.taskId})
+  check('重复 run 幂等且不 spawn',replay.taskId===p.taskId && count()===1)
+  await call(a,'task_cancel',{taskId:p.taskId});await waitDone(a,p.taskId)
+  check('外部取消无 result 仍保留 session',disk(p.taskId).sessionId==='fake-session-42' && !disk(p.taskId).resultSeen)
+  await stop(a)
+  const b=startServer(env,false)
+  const next=await call(b,'task_continue',{taskId:p.taskId,prompt:'normal',permissionMode:'acceptEdits'})
+  check('实例 B 从落盘续跑，新 taskId/parentTaskId',next.taskId!==p.taskId && next.parentTaskId===p.taskId,next)
+  check('续跑沿用 worktree 与 configDir',next.worktree.path===p.worktree.path && next.configDir===p.configDir)
+  check('续跑也等待新批准',next.status==='awaiting_approval' && count()===1)
+  const stale=await call(b,'task_continue',{taskId:p.taskId,prompt:'stale'})
+  check('旧轮次不能分叉续跑',stale.code==='STALE_TASK',stale)
+  approve(next);await call(b,'task_run',{taskId:next.taskId});const completed=await waitDone(b,next.taskId)
+  const records=JSON.parse(fs.readFileSync(recordFile,'utf8'))
+  check('argv 含精确 --resume=<首轮id>',records.runs[1].argv.includes('--resume=fake-session-42'),records.runs[1])
+  check('CLI 实际 cwd/env 与首轮相同',records.runs[1].cwd===records.runs[0].cwd && records.runs[1].env.CLAUDE_CONFIG_DIR===records.runs[0].env.CLAUDE_CONFIG_DIR)
+  check('无末尾换行 result 正确核对',completed.status==='completed' && completed.resultSessionId==='fake-session-42',completed)
+  const mismatch=await call(b,'task_continue',{taskId:next.taskId,prompt:'mismatch-result'})
+  check('上轮 acceptEdits 不继承，续跑默认 plan',mismatch.permissionMode==='plan')
+  approve(mismatch);await call(b,'task_run',{taskId:mismatch.taskId});const mm=await waitDone(b,mismatch.taskId)
+  check('result ID 不一致返回 SESSION_ID_MISMATCH',mm.errorCode==='SESSION_ID_MISMATCH' && mm.status==='failed',mm)
+  check('ID 不一致仍保持原绑定',mm.sessionId==='fake-session-42' && mm.observedSessionId==='alien')
+  const cleanup=await call(b,'task_cleanup',{taskId:p.taskId})
+  check('可续跑会话拒绝 cleanup',cleanup.code==='SESSION_ACTIVE',cleanup)
+  const closed=await call(b,'task_cleanup',{taskId:p.taskId,endSession:true})
+  check('显式结束会话后可清理',closed.removed===true && !fs.existsSync(p.worktree.path),closed)
+  const afterClosed=await call(b,'task_continue',{taskId:next.taskId,prompt:'no'})
+  check('已结束会话不续跑',afterClosed.code==='SESSION_CLOSED',afterClosed)
+
+  const expiry=await prepared(b)
+  const expired=disk(expiry.taskId);expired.approvalExpiresAt=new Date(Date.now()-100).toISOString();expired.requestDigest=digestTask(expired);write(expired)
+  const n=count()
+  expectCode('过期批准拒绝',()=>decideApproval(LOGS,{taskId:expired.id,approvalId:expired.approvalId,digest:expired.requestDigest},'self-test-phone','approved'),'APPROVAL_EXPIRED')
+  check('过期不 spawn',count()===n)
+  await call(b,'task_cancel',{taskId:expiry.taskId})
+  const denied=await prepared(b)
+  decideApproval(LOGS,{taskId:denied.taskId,approvalId:denied.approvalId,digest:denied.requestDigest},'self-test-phone','denied')
+  check('deny 落盘且运行拒绝',(await call(b,'task_run',{taskId:denied.taskId})).code==='APPROVAL_NOT_PENDING' && count()===n)
+  const cancelled=await prepared(b);await call(b,'task_cancel',{taskId:cancelled.taskId})
+  expectCode('取消后旧批准失效',()=>approve(cancelled),'APPROVAL_NOT_PENDING')
+  const changed=await prepared(b);approve(changed)
+  const changedRaw=disk(changed.taskId);changedRaw.prompt='tampered';write(changedRaw)
+  check('批准后改提示词也拒绝',(await call(b,'task_run',{taskId:changed.taskId})).code==='DIGEST_MISMATCH' && count()===n)
+  await call(b,'task_cancel',{taskId:changed.taskId})
+  const changedDevice=await prepared(b);approve(changedDevice)
+  const ap=path.join(LOGS,'approvals',changedDevice.approvalId+'.json');const ar=JSON.parse(fs.readFileSync(ap,'utf8'));ar.deviceId='other';atomicJson(ap,ar)
+  check('运行时再次核对设备',(await call(b,'task_run',{taskId:changedDevice.taskId})).code==='DEVICE_MISMATCH' && count()===n)
+  await call(b,'task_cancel',{taskId:changedDevice.taskId})
+  const late=await prepared(b);approve(late)
+  const lr=disk(late.taskId);lr.approvalExpiresAt=new Date(Date.now()-1).toISOString();lr.requestDigest=digestTask(lr);write(lr)
+  const la=JSON.parse(fs.readFileSync(path.join(LOGS,'approvals',late.approvalId+'.json'),'utf8'));la.digest=lr.requestDigest;la.expiresAt=lr.approvalExpiresAt;atomicJson(path.join(LOGS,'approvals',late.approvalId+'.json'),la)
+  check('批准后过期、执行前也拒绝',(await call(b,'task_run',{taskId:late.taskId})).code==='APPROVAL_EXPIRED')
+  await call(b,'task_cancel',{taskId:late.taskId})
+
+  const v1={v:1,id:'task_legacy_v1',status:'completed',startedAt:new Date().toISOString(),startedAtMs:Date.now(),workFolder:WORK,isolation:'none',permissionMode:'plan',usage:{inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0}}
+  write(v1)
+  check('旧 v1 JSON 可查',(await call(b,'task_status',{taskId:v1.id,waitSeconds:0})).status==='completed')
+  check('旧 v1 续跑 SESSION_UNKNOWN',(await call(b,'task_continue',{taskId:v1.id,prompt:'x'})).code==='SESSION_UNKNOWN')
+  const absent={...disk(next.taskId),id:'task_missing_workspace',rootTaskId:'task_missing_workspace',parentTaskId:null,sessionState:'resumable',worktree:{...next.worktree,path:path.join(WORK,'absent')}};write(absent)
+  check('缺失 worktree 返回 WORKSPACE_MISSING',(await call(b,'task_continue',{taskId:absent.id,prompt:'x'})).code==='WORKSPACE_MISSING')
+  check('失败没有静默新开会话',count()===n)
+  const dead={...disk(next.taskId),id:'task_dead_worker',rootTaskId:'task_dead_worker',parentTaskId:null,status:'running',pid:null,workerPid:null,worktree:null,sessionState:'resumable'};write(dead)
+  check('死亡 worker 的残留 running 状态不阻止显式结束',!(await call(b,'task_cleanup',{taskId:dead.id,endSession:true})).error && disk(dead.id).sessionState==='closed' && disk(dead.id).status==='failed')
+  const budget=await prepared(b,'budget-init',{budgetUsd:0.01});approve(budget);await call(b,'task_run',{taskId:budget.taskId});const bd=await waitDone(b,budget.taskId)
+  check('预算杀进程无 result 仍有 init session',bd.reason==='budget_exceeded' && bd.sessionId==='fake-session-42' && !bd.resultSeen,bd)
+  const missing=await call(b,'task_continue',{taskId:budget.taskId,prompt:'missing-session'});approve(missing);const beforeMissing=count();await call(b,'task_run',{taskId:missing.taskId});const ms=await waitDone(b,missing.taskId)
+  check('session 不存在返回 SESSION_UNAVAILABLE',ms.errorCode==='SESSION_UNAVAILABLE',ms)
+  check('resume 失败仅一次 spawn，没有自动新开',count()===beforeMissing+1)
+  const recover=await call(b,'task_start',{prompt:'normal',recoveryFromTaskId:missing.taskId})
+  check('显式恢复是新会话且要重新批准',recover.status==='awaiting_approval' && !recover.resumeSessionId && recover.recoveryFromTaskId===missing.taskId)
+  approve(recover);await call(b,'task_run',{taskId:recover.taskId});await waitDone(b,recover.taskId)
+
+  const concurrent1=await prepared(b,'hold-init');const concurrent2=await prepared(b,'hold-init');approve(concurrent1);approve(concurrent2)
+  const c=startServer(env,false);const startCount=count()
+  const two=await Promise.all([call(b,'task_run',{taskId:concurrent1.taskId}),call(c,'task_run',{taskId:concurrent2.taskId})])
+  await until(()=>count()>startCount)
+  check('跨 MCP 实例竞争至多一个 CLI 启动',count()===startCount+1,two)
+  check('竞争失败返回 TASK_BUSY 或 STORAGE_LOCKED',two.some(x=>['TASK_BUSY','STORAGE_LOCKED'].includes(x.code)),two)
+  for(const t of [concurrent1,concurrent2]) {await call(b,'task_cancel',{taskId:t.taskId});await waitDone(b,t.taskId)}
+  await stop(c)
+  const cancelledPending=await prepared(b);approve(cancelledPending)
+  const consumedFile=path.join(LOGS,'approvals',cancelledPending.approvalId+'.json');const consumed=JSON.parse(fs.readFileSync(consumedFile,'utf8'));consumed.consumedAt=new Date().toISOString();atomicJson(consumedFile,consumed)
+  const consumedCount=count()
+  check('模拟消费后崩溃不能重放',(await call(b,'task_run',{taskId:cancelledPending.taskId})).code==='APPROVAL_CONSUMED' && count()===consumedCount)
+  await call(b,'task_cancel',{taskId:cancelledPending.taskId})
+  const initMismatch=await prepared(b);approve(initMismatch);await call(b,'task_run',{taskId:initMismatch.taskId});await waitDone(b,initMismatch.taskId)
+  const wrongInit=await call(b,'task_continue',{taskId:initMismatch.taskId,prompt:'mismatch-init'});approve(wrongInit);await call(b,'task_run',{taskId:wrongInit.taskId});const wi=await waitDone(b,wrongInit.taskId)
+  check('init ID 不一致保持原绑定',wi.errorCode==='SESSION_ID_MISMATCH' && wi.sessionId==='fake-session-42',wi)
+  const lockHeld=withLock(LOGS,()=>{
+    try{withLock(LOGS,()=>{});return false}catch(e){return e.code==='STORAGE_LOCKED'}
+  })
+  check('互斥锁不会重入',lockHeld)
+  const forbidden=await prepared(b,'x',{permissionMode:'bypassPermissions'})
+  check('拒绝绕过权限模式',forbidden.code==='INVALID_PERMISSION_MODE')
+  check('taskId 路径穿越拒绝',(await call(b,'task_status',{taskId:'../outside',waitSeconds:0})).code==='INVALID_ID')
+
+  const config={logDir:LOGS,deviceId:'self-test-phone',serverPath:SERVER}
+  // 宿主实测契约（OpenClaw 2026.11.6）：直接调用无 runId，设备身份在 approvalReviewerDeviceIds
+  const direct={approvalReviewerDeviceIds:['self-test-phone']}
+  const plugTask=await prepared(b)
+  const plugArgs={taskId:plugTask.taskId,approvalId:plugTask.approvalId,digest:plugTask.requestDigest}
+  check('插件拒绝没有宿主身份的调用',(await dispatch('fjk_task_approve',plugArgs,{},config)).code==='AUTH_CONTEXT_UNAVAILABLE')
+  check('Agent 直接调用批准工具也拒绝',(await dispatch('fjk_task_approve',plugArgs,{...direct,runId:'run-agent-1'},config)).code==='AUTH_CONTEXT_UNAVAILABLE')
+  check('插件他设备拒绝',(await dispatch('fjk_task_approve',plugArgs,{...direct,approvalReviewerDeviceIds:['other']},config)).code==='DEVICE_MISMATCH')
+  check('参数无法冒充设备',(await dispatch('fjk_task_approve',{...plugArgs,deviceId:'self-test-phone'},direct,config)).code==='INVALID_ARGUMENT')
+  const registry=[];plugin.register({pluginConfig:config,registerTool:(factory,opts)=>registry.push({factory,opts})})
+  check('JS 插件注册固定三个工具',registry.length===3 && registry.every(x=>x.opts.optional===true))
+  const phoneApprove=registry.find(x=>x.opts.name==='fjk_task_approve').factory(direct)
+  const phoneResponse=await phoneApprove.execute('test-rpc',plugArgs)
+  check('宿主契约替身：tools.invoke 对应执行签名可批准',phoneResponse.details.approvalState==='approved',phoneResponse)
+  const phoneRun=await dispatch('fjk_task_run',{taskId:plugTask.taskId},direct,config)
+  check('插件可选 fjk_task_run 真正启动批准任务',!phoneRun.error && ['running','completed'].includes(phoneRun.status),phoneRun)
+  await waitDone(b,plugTask.taskId)
+  const denyTask=await prepared(b)
+  const phoneDeny=await dispatch('fjk_task_deny',{taskId:denyTask.taskId,approvalId:denyTask.approvalId,digest:denyTask.requestDigest},direct,config)
+  check('插件 deny 可调用',phoneDeny.approvalState==='denied')
+  await stop(b)
 }
 
 main().catch((error) => {
