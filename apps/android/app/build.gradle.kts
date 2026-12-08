@@ -31,6 +31,8 @@ android {
 }
 
 dependencies {
+    // Ed25519：本机 JCA 不提供 Ed25519 签名（默认 provider 会返回 EC 密钥），自带纯 Java 实现。
+    implementation("net.i2p.crypto:eddsa:0.3.0")
     val composeBom = platform("androidx.compose:compose-bom:2024.09.00")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")

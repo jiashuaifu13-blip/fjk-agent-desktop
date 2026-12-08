@@ -19,6 +19,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.fjk.remote.data.PairingClient
 import com.fjk.remote.data.TokenStore
+import com.fjk.remote.net.DeviceIdentity
 import com.fjk.remote.net.RemoteSession
 import com.fjk.remote.theme.FjkTheme
 import com.fjk.remote.ui.ApprovalSheet
@@ -34,6 +35,17 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val store = TokenStore(applicationContext)
+        // 设备身份：网关 connect 需要签名设备块；首次启动生成 Ed25519 密钥并算出 deviceId。
+        try {
+            DeviceIdentity.ensure(applicationContext)
+            android.util.Log.i("FJK_DEVICE", "deviceId=" + DeviceIdentity.id)
+        } catch (e: Exception) {
+            android.util.Log.e("FJK_DEVICE", "ensure failed: " + e, e)
+            runCatching {
+                java.io.File(filesDir, "device-id-error.txt")
+                    .writeText(e.toString() + "\n" + e.stackTraceToString())
+            }
+        }
         setContent {
             FjkTheme {
                 Surface(Modifier.fillMaxSize()) {
@@ -61,8 +73,15 @@ private fun RemoteApp(tokens: TokenStore) {
     var busy by remember { mutableStateOf(false) }
     var uiError by remember { mutableStateOf<String?>(null) }
     var dismissedApproval by remember { mutableStateOf<String?>(null) }
+    var pendingTasks by remember { mutableStateOf<List<RemoteSession.PendingTask>>(emptyList()) }
     LaunchedEffect(remote) {
         if (!tokens.deviceToken.isNullOrBlank() && !tokens.gatewayToken.isNullOrBlank()) remote.connect()
+    }
+    LaunchedEffect(state) {
+        while (state == RemoteSession.State.READY) {
+            pendingTasks = try { remote.pendingTasks() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
+            kotlinx.coroutines.delay(4000)
+        }
     }
     LaunchedEffect(state) {
         if (state == RemoteSession.State.READY && page == "connect") page = "sessions"
@@ -123,6 +142,18 @@ private fun RemoteApp(tokens: TokenStore) {
                         busy = busy || state != RemoteSession.State.READY,
                         error = uiError ?: remoteError ?: if (state != RemoteSession.State.READY) "连接恢复中…" else null,
                         approvalNotice = approvalNotice,
+                        pendingTasks = pendingTasks,
+                        onDecidePending = { task, allow ->
+                            guarded {
+                                val ok = remote.decidePendingTask(task, allow)
+                                if (ok) {
+                                    pendingTasks = pendingTasks.filterNot { it.taskId == task.taskId }
+                                } else {
+                                    uiError = "该任务已处理或已过期"
+                                }
+                                pendingTasks = try { remote.pendingTasks() } catch (e: Exception) { emptyList() }
+                            }
+                        },
                         onBack = { page = "sessions" },
                         onSend = { text -> guarded { remote.sendChat(text) } },
                         onAbort = { guarded { remote.abortChat() } }

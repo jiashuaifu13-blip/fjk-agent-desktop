@@ -8,11 +8,12 @@
  */
 import { execFile } from 'node:child_process'
 import path from 'node:path'
-import { defaultLogDir, decideApproval, fault, validId } from './task-store.mjs'
-export const TOOL_NAMES=['fjk_task_approve','fjk_task_deny','fjk_task_run']
+import { allTasks, approvalRecord, defaultLogDir, decideApproval, fault, validId } from './task-store.mjs'
+export const TOOL_NAMES=['fjk_task_approve','fjk_task_deny','fjk_task_run','fjk_task_pending']
 const string={type:'string',minLength:1}
 const approvalSchema={type:'object',properties:{taskId:string,approvalId:string,digest:{type:'string',pattern:'^[a-f0-9]{64}$'}},required:['taskId','approvalId','digest'],additionalProperties:false}
 const runSchema={type:'object',properties:{taskId:string},required:['taskId'],additionalProperties:false}
+const emptySchema={type:'object',properties:{},additionalProperties:false}
 export const configSchema={type:'object',additionalProperties:false,properties:{
   logDir:{type:'string'},serverPath:{type:'string'},deviceId:{type:'string'},
   deviceContextPath:{type:'string'},sourceContextPath:{type:'string'},
@@ -43,13 +44,17 @@ export async function dispatch(name,args,context,config={}) {
     context?.signal?.throwIfAborted?.()
     context?.assertInvocationCurrent?.()
     const device=trustedDevice(context,config)
-    validId(args?.taskId)
     const logDir=config.logDir || defaultLogDir()
     let result
     if(name==='fjk_task_approve' || name==='fjk_task_deny') {
       if(Object.keys(args).some(k=>!['taskId','approvalId','digest'].includes(k))) throw fault('INVALID_ARGUMENT')
       result=decideApproval(logDir,args,device,name==='fjk_task_approve'?'approved':'denied')
+    } else if(name==='fjk_task_pending') {
+      if(Object.keys(args).length) throw fault('INVALID_ARGUMENT')
+      const tasks=allTasks(logDir).filter(t=>t.status==='awaiting_approval').filter(t=>{try{const a=approvalRecord(logDir,t);return !a||!a.decision}catch(e){return true}})
+      result={ok:true,count:tasks.length,tasks:tasks.map(t=>({taskId:t.id,approvalId:t.approvalId,digest:t.requestDigest,prompt:String(t.prompt||'').slice(0,400),workFolder:t.workFolder,permissionMode:t.permissionMode,budgetUsd:t.budgetUsd,maxTurns:t.maxTurns,expiresAt:t.approvalExpiresAt,mayModifyFiles:t.permissionMode==='acceptEdits'}))}
     } else if(name==='fjk_task_run') {
+      validId(args?.taskId)
       if(Object.keys(args).some(k=>k!=='taskId')) throw fault('INVALID_ARGUMENT')
       if(!config.serverPath || !path.isAbsolute(config.serverPath)) throw fault('SERVER_PATH_UNCONFIGURED')
       result=await new Promise((resolve,reject)=>{
@@ -67,7 +72,7 @@ export async function dispatch(name,args,context,config={}) {
 export function createTools(context,config={}) {
   return TOOL_NAMES.map(name=>({
     name,label:name,description:name==='fjk_task_run'?'Run an already approved FJK task.':'Phone-only FJK approval decision. Never callable from an Agent turn.',
-    parameters:name==='fjk_task_run'?runSchema:approvalSchema,
+    parameters:name==='fjk_task_run'?runSchema:name==='fjk_task_pending'?emptySchema:approvalSchema,
     async execute(_id,args) {
       const result=await dispatch(name,args,context,config)
       return {content:[{type:'text',text:JSON.stringify(result)}],details:result,isError:!!result.error}
@@ -79,6 +84,6 @@ export default {
   register(api) {
     const config=api.pluginConfig || {}
     // Factory context must come from OpenClaw. Fail closed when this host lacks direct-call provenance.
-    for(const name of TOOL_NAMES) api.registerTool(context=>createTools(context,config).find(t=>t.name===name),{name,optional:true})
+    for(const name of TOOL_NAMES) api.registerTool(context=>createTools(context,config).find(t=>t.name===name),{name,optional:name!=='fjk_task_pending'})
   }
 }

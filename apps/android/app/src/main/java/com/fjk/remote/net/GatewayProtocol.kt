@@ -83,6 +83,14 @@ class GatewayProtocol(
                             onError("Gateway token missing")
                             return
                         }
+                        val scopes = listOf(
+                            "operator.read",
+                            "operator.write",
+                            "operator.approvals",
+                            "operator.sessions.read",
+                            "operator.sessions.write",
+                            "operator.admin"
+                        )
                         val params = JSONObject()
                             .put("minProtocol", 4).put("maxProtocol", 4)
                             .put("caps", JSONArray().put("approvals").put("exec-approvals"))
@@ -93,13 +101,21 @@ class GatewayProtocol(
                             .put("role", "operator")
                             // 审批订阅实测需要 operator.admin（仅有 approvals 会被网关拒绝），
                             // 用户已明确授权手机端持有该权限；其余四项保留以兼容版本差异。
-                            .put("scopes", JSONArray()
-                                .put("operator.read")
-                                .put("operator.write")
-                                .put("operator.approvals")
-                                .put("operator.sessions.read")
-                                .put("operator.sessions.write")
-                                .put("operator.admin"))
+                            .put("scopes", JSONArray().apply { scopes.forEach { put(it) } })
+                        // 设备身份：网关校验签名后才会把本机 deviceId 作为「可信调用来源」交给批准插件。
+                        val nonce = frame.payload.optString("nonce")
+                        if (nonce.isNotEmpty()) {
+                            DeviceIdentity.deviceBlock(
+                                nonce = nonce,
+                                token = gatewayToken,
+                                clientId = "gateway-client",
+                                clientMode = "backend",
+                                role = "operator",
+                                scopes = scopes,
+                                platform = "android",
+                                deviceFamily = ""
+                            )?.let { params.put("device", it) }
+                        }
                         val id = sequence.incrementAndGet().toString()
                         connectId = id
                         val pendingConnect = CompletableDeferred<Any?>()

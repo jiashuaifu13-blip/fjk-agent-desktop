@@ -408,6 +408,55 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         }
     }
 
+    data class PendingTask(
+        val taskId: String,
+        val approvalId: String,
+        val digest: String,
+        val prompt: String,
+        val workDir: String,
+        val mode: String,
+        val budgetUsd: Double,
+        val mayModifyFiles: Boolean
+    )
+
+    /** 读取待批准的 fjk 任务（走插件只读工具，需要本机签名设备身份）。 */
+    suspend fun pendingTasks(): List<PendingTask> = withContext(Dispatchers.IO) {
+        val params = org.json.JSONObject().put("name", "fjk_task_pending").put("args", org.json.JSONObject())
+        val res = try { protocol.request("tools.invoke", params) } catch (e: CancellationException) { throw e } catch (e: Exception) { DeviceIdentity.debug("pending-error.txt", e.toString()); return@withContext emptyList() }
+        DeviceIdentity.debug("pending-raw.txt", res.toString().take(1500))
+        val out = res.optJSONObject("output") ?: return@withContext emptyList()
+        val details = out.optJSONObject("details") ?: org.json.JSONObject(out.optString("content"))
+        val arr = details.optJSONArray("tasks") ?: return@withContext emptyList()
+        DeviceIdentity.debug("pending-count.txt", arr.length().toString())
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            PendingTask(
+                taskId = o.optString("taskId"),
+                approvalId = o.optString("approvalId"),
+                digest = o.optString("digest"),
+                prompt = o.optString("prompt"),
+                workDir = o.optString("workFolder"),
+                mode = o.optString("permissionMode"),
+                budgetUsd = o.optDouble("budgetUsd", 0.0),
+                mayModifyFiles = o.optBoolean("mayModifyFiles", false)
+            )
+        }
+    }
+
+    /** 批准/拒绝一个待办任务；失败抛出异常由调用方提示。 */
+    suspend fun decidePendingTask(task: PendingTask, allow: Boolean): Boolean = withContext(Dispatchers.IO) {
+        val args = org.json.JSONObject()
+            .put("taskId", task.taskId)
+            .put("approvalId", task.approvalId)
+            .put("digest", task.digest)
+        val params = org.json.JSONObject()
+            .put("name", if (allow) "fjk_task_approve" else "fjk_task_deny")
+            .put("args", args)
+        val res = protocol.request("tools.invoke", params)
+        val out = res.optJSONObject("output") ?: return@withContext false
+        val details = out.optJSONObject("details") ?: org.json.JSONObject(out.optString("content"))
+        details.optString("approvalState") == if (allow) "approved" else "denied"
+    }
     suspend fun resolveApproval(id: String, allow: Boolean) = withContext(Dispatchers.Main.immediate) {
         try {
             protocol.request("exec.approval.resolve", JSONObject().put("id", id)

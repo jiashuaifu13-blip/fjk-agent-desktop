@@ -29,6 +29,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import com.fjk.remote.net.RemoteSession
 import com.fjk.remote.theme.FjkTokens
 import com.fjk.remote.ui.components.FjkPressButton
@@ -50,6 +51,8 @@ fun ChatScreen(
     busy: Boolean,
     error: String?,
     approvalNotice: String? = null,
+    pendingTasks: List<RemoteSession.PendingTask> = emptyList(),
+    onDecidePending: (RemoteSession.PendingTask, Boolean) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onSend: (String) -> Unit,
     onAbort: () -> Unit
@@ -161,6 +164,39 @@ fun ChatScreen(
             FjkTaskProgressBar(progress = taskProgress)
         }
 
+        pendingTasks.forEach { task ->
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(FjkTokens.Radius.panel)
+            ) {
+                Column(Modifier.padding(FjkTokens.Spacing.sm), verticalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.xxs)) {
+                    Text(
+                        text = if (task.mayModifyFiles) "Claude 任务待确认 · 可改文件" else "Claude 任务待确认 · 只读",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = task.prompt,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${task.workDir} · 预算 $" + "%.2f".format(task.budgetUsd) + " · " + task.mode,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.sm)) {
+                        FjkPressButton(onClick = { onDecidePending(task, false) }) { Text("拒绝") }
+                        FjkPressButton(onClick = { onDecidePending(task, true) }) { Text("允许") }
+                    }
+                }
+            }
+        }
         Surface(
             modifier = Modifier.fillMaxWidth(),
             color = MaterialTheme.colorScheme.surface,
