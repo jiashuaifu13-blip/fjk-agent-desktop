@@ -762,6 +762,22 @@ ROUND_RUN-HANG-AND-BUDGET（2026-12-08，卡死诊断/解卡 + 预算实测 + to
   `mcp.fjk-task.task_list`、`MCP.fjk-task.task_list`、以及原生 `exec`）全部返回 `Tool not available` ——
   说明工具目录要靠正确上下文解析，此路尚未打通。
 
+ROUND_ACCEPTANCE-2026-12-08（阶段验收：已达成项逐条跑证据）:
+- 基线：HEAD `aadead7`、工作树干净；`openclaw mcp doctor` 三项 ok（basic-memory / claude-code-mcp / fjk-task）。
+- 配置静态核验：`fjk-task` env 齐全（默认工作区 `D:\pet-desp`、isolation=worktree、budget=$0.20、plan、900 s、maxTurns=44）；
+  claude-code-mcp 已是 `CLAUDE_PERMISSION_MODE=plan`；补丁核验 `dangerously-skip-permissions` **不存在**、`--permission-mode` 存在。
+- 自测（免费）：`node tools/fjk-task-mcp/test-client.mjs` → **41 项全 PASS**（start/status/wait/cancel/busy/timeout/budget/
+  worktree 隔离与 cleanup/状态落盘/默认工作区/progressLine）。
+- 真机端到端（19:11 起，新建会话 `agent:main:dashboard:925259ae…`，只发一句
+  「让 Claude 数一下 apps/android 下有多少个 .kt 文件」）：Agent 自动补齐 `workFolder=D:\pet-desp` 并派活，
+  **40 s 内返回正确结果 28 个 .kt**（按目录：components 12 / net 5 / ui 4 / theme 2 / data 2 / 根 1）。
+- **验收发现（重要）**：这次它选的是**同步的 `claude_code`**，不是 `fjk-task` —— 于是没有 taskId、没有进度行、
+  没有 worktree 隔离、没有预算/回合上限。与 12-06 那次选 `fjk-task` 的行为不一致，说明「路由靠模型判断」不可靠，
+  这正是待办 8（硬路由）要解决的。
+- 卫生：清理了 12-06 遗留的 **7 个 worktree + 7 个 `fjk/task/*` 分支**（均 0 提交，只读任务产物），
+  清理后 `git status` 干净、只剩主工作树。→ 说明 cleanup 现在靠手动，需要自动清理策略。
+- 本轮花费：1 次 agent 回合 + 1 次 CLI（≈0.01 USD）。
+
 STAGE_REMAINING（此阶段还差什么，按依赖排序）:
 1. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
    手机端入口的中继回传未单独验证（同一 Agent 会话，只差中继一段）。
@@ -781,3 +797,5 @@ STAGE_REMAINING（此阶段还差什么，按依赖排序）:
 8. 🔴 **硬路由（进行中）**：让「让claude…／派活」不经模型判断，直接调 `task_start`。
    通道已找到（WS `tools.invoke` / HTTP `POST /tools/invoke`），但工具名解析未通（见 ROUND_RUN-HANG-AND-BUDGET）。
 9. 🔴 **run 无事件超时**：未做。12-08 那次卡了 8 分钟才人工 abort，需要 watchdog 自动收掉。
+10. 🟡 **worktree/分支自动清理**：验收时发现 12-06 遗留 7 个 worktree + 7 个 `fjk/task/*` 分支需手动清；
+   建议按「任务结束 N 小时且 0 提交」自动回收。
