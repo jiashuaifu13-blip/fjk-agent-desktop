@@ -743,6 +743,25 @@ ROUND_FJK-TASK-NL-ROUTING（2026-12-06 深夜，手机端不再需要说工具�
   要彻底解决必须给手机一个可读的数据源（网关 RPC / 插件暴露 `task_status`）+ 客户端轮询，而不是靠模型转述。
 - 顺带修：`progressLine` 在长时间无输出时改说「暂无输出（可能在上游排队/重试）」，不再误报「正在启动」。
 
+ROUND_RUN-HANG-AND-BUDGET（2026-12-08，卡死诊断/解卡 + 预算实测 + tools.invoke 探索）:
+- 08:35 用户原话「让claude把数据库复习这个文件夹下的文件数数有几个」→ Agent **没有派活**，改用自带 `exec` 满盘找：
+  列 `C:\Users\…\Desktop`/`Documents`/`Downloads`、`D:\` 根、最后 `D:\桌面` 才看到目标文件夹；
+  期间 08:36:21 OpenClaw 自带 `ls` 工具报错（`[tools] ls failed:` 空错误）。
+- **卡死**：最后一个事件是 08:39:32 的工具结果，之后 8 分钟再无事件，`inFlightRun` 仍在；
+  网关进程只有本地 WS、**无任何出站 socket**（不是等网络）；无 `claude.exe`、无新任务 JSON。
+  09:00:37 `chat.abort {sessionKey, runId}` 解卡（返回 `runIds`），随后该 dashboard 会话被删（`sessions.list` 只剩 `agent:main:main`）。
+- 根因三层：① Agent 回合在「工具结果回来后」不再发起下一次模型调用，且**没有任何无事件超时**兜底；
+  ② 当前模型 `tokenshop/MiniMax-M3.1-Flash` 忽略 AGENTS.md 路由表，用 exec 自己干（路由靠模型自觉不可靠）；
+  ③ `ls` 工具报错后退化成 `cmd /c dir` 扫全盘，放大耗时与错误路径。
+- 用户要的答案（本地直接数）：`D:\桌面\数据库复习` = **29 个文件 / 5 个子目录 / 52.2 MB**（docx 13、py 9、pdf 4、json 1、jsonl 1）。
+- **预算上限实测有效**：15:37–15:44 一次 `isolation=none` 任务烧到 **1,358,835 input tokens**、6 分 17 秒，
+  被预算在 ≈**$0.2038** 处杀掉（`reason=budget_exceeded`、exit 1）。同时也暴露 worker 在模糊任务上会反复试命令。
+- **`tools.invoke` 探索（硬路由的关键）**：WS RPC `tools.invoke` 只接受 `{name, args, sessionKey?, agentId?}`
+  （传 `tool` 会报 `unexpected property`）；另有 HTTP `POST /tools/invoke`（网关同端口，Bearer=gateway token）。
+  但用 7 个候选名（`fjk-task__task_list`、`fjk_task__task_list`、`mcp__fjk-task__task_list`、`fjk-task.task_list`、
+  `mcp.fjk-task.task_list`、`MCP.fjk-task.task_list`、以及原生 `exec`）全部返回 `Tool not available` ——
+  说明工具目录要靠正确上下文解析，此路尚未打通。
+
 STAGE_REMAINING（此阶段还差什么，按依赖排序）:
 1. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
    手机端入口的中继回传未单独验证（同一 Agent 会话，只差中继一段）。
@@ -752,9 +771,13 @@ STAGE_REMAINING（此阶段还差什么，按依赖排序）:
 3. ✅ 已完成（`327127c`）：`fjk-task` MCP 提供 task id / status / cancel + 超时杀进程树，单并发、workFolder 白名单；
    真机 14.0 s 跑通。
 4. ✅ 已完成（2026-12-06 20:23）：worktree 隔离（默认）+ 预算（$0.20 实时估算、超限即杀）+ `--max-turns 40` + 超时 900 s。
+   12-08 实测预算有效：一次任务在 ≈$0.204 处被杀（1.36M input tokens）。
    **仍缺**：预算单价需按网关真实账单校准；手机端看不到任务进度/分支信息。
 5. 🟡 部分完成：进度的**产生**已解决（`progressLine` + 默认工作区 + 路由表，用户不必说工具名/路径）；
    **还缺「进度能一直更新」**：Agent 回合结束后无人再写会话，手机上的 ⏳ 不会自动变 ✅。
    正解是给手机一个可查询的数据源（网关 RPC / 插件）并让客户端轮询。
 6. （可选）DSH 凭证注入，作为第二个工人/备选。
 7. 更早遗留：中继生产部署授权项（Header token 真机验证、nginx 日志脱敏）、桌宠 Batch 2B（用户已后置）。
+8. 🔴 **硬路由（进行中）**：让「让claude…／派活」不经模型判断，直接调 `task_start`。
+   通道已找到（WS `tools.invoke` / HTTP `POST /tools/invoke`），但工具名解析未通（见 ROUND_RUN-HANG-AND-BUDGET）。
+9. 🔴 **run 无事件超时**：未做。12-08 那次卡了 8 分钟才人工 abort，需要 watchdog 自动收掉。
