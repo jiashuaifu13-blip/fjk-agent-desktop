@@ -41,7 +41,7 @@ import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { StringDecoder } from 'node:string_decoder'
 import { EXTRA_FIELDS, LIVE, fault, validId, atomicJson, withLock, allTasks, digestTask,
-  readTask, consumeApproval, approvalRecord } from '../../extensions/fjk-approval/dist/task-store.mjs'
+  readTask, consumeApproval, approvalRecord, findByRequestId } from '../../extensions/fjk-approval/dist/task-store.mjs'
 
 const SERVER_NAME = 'fjk-task'
 const SERVER_VERSION = '0.3.0'
@@ -508,10 +508,10 @@ function createWorktree(taskId, repo) {
 }
 
 /** Prepare only. All calls, including plan, require a fresh phone approval. */
-function startTask(args) {
+function startTask(args, internal = {}) {
   const prompt = typeof args?.prompt === 'string' ? args.prompt.trim() : ''
   if (!prompt) throw fault('INVALID_ARGUMENT','prompt is required')
-  if ('sessionId' in args || 'approved' in args || 'allowedTools' in args) throw fault('INVALID_ARGUMENT')
+  if ('sessionId' in args || 'approved' in args || 'allowedTools' in args || 'route' in args || 'requestId' in args || 'requestHash' in args || 'creatorDeviceId' in args) throw fault('INVALID_ARGUMENT')
   const prior = args.recoveryFromTaskId ? getTask(args.recoveryFromTaskId) : null
   if (prior && (LIVE.has(prior.status) || prior.status === 'awaiting_approval')) throw fault('TASK_BUSY')
   const workFolder = prior?.workFolder || args.workFolder?.trim() || DEFAULT_WORKSPACE
@@ -541,6 +541,8 @@ function startTask(args) {
     sessionState:'unknown',approvalState:'pending',approvalId:crypto.randomUUID(),
     approvalDeviceId:process.env.FJK_APPROVAL_DEVICE_ID || null,
     approvalExpiresAt:new Date(Date.now()+300000).toISOString(),requestVersion:1,
+    route:internal.route || null,requestId:internal.requestId || null,
+    requestHash:internal.requestHash || null,creatorDeviceId:internal.creatorDeviceId || null,
     runnerConfig:{cliPath:CLi_PATH,argsTemplate:ARGS_TEMPLATE,price:PRICE},
     logFile:path.join(LOG_DIR,`${id}.log`)})
   if (prior && task.worktree && !fs.existsSync(task.worktree.path)) throw fault('WORKSPACE_MISSING')
@@ -550,8 +552,15 @@ function startTask(args) {
 }
 
 function assertIdle(exceptId) {
-  const live=allTasks(LOG_DIR).find(t=>t.id!==exceptId && LIVE.has(t.status) &&
-    (t.status==='starting' || pidAlive(t.pid) || pidAlive(t.workerPid)))
+  const live=allTasks(LOG_DIR).find(t=>{
+    if(t.id===exceptId) return false
+    // 待批准也占用唯一槽位（未过期时），避免过期任务堆叠。
+    if(t.status==='awaiting_approval') {
+      const expires=Date.parse(t.approvalExpiresAt)
+      return !Number.isFinite(expires) || Date.now()<expires
+    }
+    return LIVE.has(t.status) && (t.status==='starting' || pidAlive(t.pid) || pidAlive(t.workerPid))
+  })
   if(live) throw fault('TASK_BUSY',`TASK_BUSY: ${live.id}`)
 }
 function assertLatest(task) {
@@ -586,10 +595,11 @@ function buildCliArgs(task) {
   const template=task.runnerConfig?.argsTemplate ?? ARGS_TEMPLATE
   return template ? template.flatMap(part => part==='{{cliArgs}}' ? base : [part==='{{prompt}}'?task.prompt:part]) : base
 }
-async function runTask(args) {
+async function runTask(args, origin='mcp') {
   let task
   withLock(LOG_DIR,()=>{
     task=getTask(args.taskId)
+    if(task.route==='hard' && origin!=='phone-control-plane') throw fault('CONTROL_PLANE_REQUIRED')
     if(task.approvalState==='consumed' || LIVE.has(task.status) || ['completed','failed'].includes(task.status)) return
     if(task.status!=='awaiting_approval') throw fault('APPROVAL_NOT_PENDING')
     assertIdle(task.id)
@@ -959,8 +969,31 @@ function handle(message) {
   if (id !== undefined) fail(id, -32601, `method not found: ${method}`)
 }
 
+/** 硬路由创建：只由插件（持有宿主可信设备身份）经 CLI 调用；MCP 无法触达。 */
+function createHardTask(p) {
+  const requestId = validId(p?.requestId)
+  const creatorDeviceId = typeof p?.creatorDeviceId === 'string' ? p.creatorDeviceId : ''
+  if (!creatorDeviceId) throw fault('UNAUTHORIZED')
+  const requestHash = typeof p?.requestHash === 'string' ? p.requestHash : ''
+  if (!requestHash) throw fault('INVALID_ARGUMENT', 'requestHash is required')
+  const existing = findByRequestId(LOG_DIR, requestId, creatorDeviceId)
+  if (existing) {
+    if (existing.requestHash === requestHash) return taskView(existing)
+    throw fault('REQUEST_CONFLICT')
+  }
+  return startTask(
+    {
+      prompt: p.prompt,
+      workFolder: p.workFolder,
+      permissionMode: p.permissionMode,
+      isolation: p.isolation,
+    },
+    { route: 'hard', requestId, requestHash, creatorDeviceId }
+  )
+}
 const workerIndex=process.argv.indexOf('--worker-task')
 const runIndex=process.argv.indexOf('--run-task')
+const createIndex=process.argv.indexOf('--create-task')
 if(workerIndex>=0) {
   try {
     const workerTaskId=process.argv[workerIndex+1]
@@ -977,8 +1010,13 @@ if(workerIndex>=0) {
     try { const task=hydrateTask(readTask(LOG_DIR,process.argv[workerIndex+1]));task.status='failed';task.errorCode=e.code||'WORKER_FAILED';task.reason=e.message;persistTask(task) } catch {}
     log(e);process.exitCode=1
   }
+} else if(createIndex>=0) {
+  try {
+    const payload=JSON.parse(fs.readFileSync(process.argv[createIndex+1],'utf8'))
+    console.log(JSON.stringify(withLock(LOG_DIR,()=>createHardTask(payload))))
+  } catch(e) { console.log(JSON.stringify({code:e.code||'ERROR',error:e.message})); process.exitCode=1 }
 } else if(runIndex>=0) {
-  try {console.log(JSON.stringify(await runTask({taskId:process.argv[runIndex+1]})))}
+  try {console.log(JSON.stringify(await runTask({taskId:process.argv[runIndex+1]},'phone-control-plane')))}
   catch(e) {console.log(JSON.stringify({code:e.code||'ERROR',error:e.message}));process.exitCode=1}
 } else {
   const rl=readline.createInterface({input:process.stdin})
