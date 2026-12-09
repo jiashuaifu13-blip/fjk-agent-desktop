@@ -44,6 +44,13 @@ import com.fjk.remote.ui.components.FjkStatusTone
 import com.fjk.remote.ui.components.FjkTaskProgressBar
 import com.fjk.remote.ui.components.findFjkTaskProgress
 
+/** Input order is the local task creation sequence; active work wins over history. */
+fun visibleOutcomes(all: List<RemoteSession.TaskOutcome>, currentKey: String): List<RemoteSession.TaskOutcome> {
+    val current = all.filter { it.sessionKey == currentKey }
+    val active = current.filter { it.status in setOf("preparing", "awaiting_approval", "starting", "running", "unknown") }
+    return (active.lastOrNull() ?: current.lastOrNull())?.let { listOf(it) } ?: emptyList()
+}
+
 @Composable
 fun ChatScreen(
     sessionKey: String,
@@ -150,6 +157,63 @@ fun ChatScreen(
                     modifier = Modifier.fjkMessageEntrance(entrances[line.identity])
                 )
             }
+            items(pendingTasks) { task ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(FjkTokens.Radius.panel)
+                ) {
+                    Column(Modifier.padding(FjkTokens.Spacing.sm), verticalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.xxs)) {
+                        Text(
+                            text = if (task.mayModifyFiles) "Claude 任务待确认 · 可改文件" else "Claude 任务待确认 · 只读",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = task.prompt,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${task.workDir} · 预算 $" + "%.2f".format(task.budgetUsd) + " · " + task.mode,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.sm)) {
+                            FjkPressButton(onClick = { onDecidePending(task, false) }) { Text("拒绝") }
+                            FjkPressButton(onClick = { onDecidePending(task, true) }) { Text("允许") }
+                        }
+                    }
+                }
+            }
+            items(visibleOutcomes(taskOutcomes, sessionKey)) { task ->
+                Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(FjkTokens.Radius.panel)) {
+                    Column(Modifier.padding(FjkTokens.Spacing.sm)) {
+                        Text(when (task.status) {
+                            "preparing" -> "任务准备中"
+                            "awaiting_approval" -> "任务待批准"
+                            "starting", "running" -> "任务运行中"
+                            "completed" -> "任务完成"
+                            "failed", "create_failed" -> "任务失败"
+                            "cancelled" -> "任务已取消"
+                            else -> "任务状态待同步"
+                        })
+                        Text(task.prompt.ifBlank { task.taskId.takeLast(8) })
+                        if (task.summary.isNotBlank()) Text(task.summary)
+                        if (task.taskId.isNotBlank() && task.status in setOf("preparing", "awaiting_approval", "starting", "running", "unknown")) {
+                            FjkPressButton(onClick = { onCancelTask(task.taskId) }) { Text("取消") }
+                        }
+                        if (task.status in setOf("completed", "failed")) Text("花费 $${task.cost} · ${task.elapsedMs / 1000} 秒 · ${task.branch}")
+                        if (task.status in setOf("create_failed", "unknown") && task.taskId.isBlank()) {
+                            FjkPressButton(onClick = { onRetryTask(task.requestId) }) { Text("重试") }
+                        }
+                    }
+                }
+            }
         }
 
         if (busy) {
@@ -167,64 +231,6 @@ fun ChatScreen(
             FjkTaskProgressBar(progress = taskProgress)
         }
 
-        pendingTasks.forEach { task ->
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = RoundedCornerShape(FjkTokens.Radius.panel)
-            ) {
-                Column(Modifier.padding(FjkTokens.Spacing.sm), verticalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.xxs)) {
-                    Text(
-                        text = if (task.mayModifyFiles) "Claude 任务待确认 · 可改文件" else "Claude 任务待确认 · 只读",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = task.prompt,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${task.workDir} · 预算 $" + "%.2f".format(task.budgetUsd) + " · " + task.mode,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.sm)) {
-                        FjkPressButton(onClick = { onDecidePending(task, false) }) { Text("拒绝") }
-                        FjkPressButton(onClick = { onDecidePending(task, true) }) { Text("允许") }
-                        FjkPressButton(onClick = { onCancelTask(task.taskId) }) { Text("取消") }
-                    }
-                }
-            }
-        }
-        taskOutcomes.forEach { task ->
-            Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(FjkTokens.Radius.panel)) {
-                Column(Modifier.padding(FjkTokens.Spacing.sm)) {
-                    Text(when (task.status) {
-                        "preparing" -> "任务准备中"
-                        "awaiting_approval" -> "任务待批准"
-                        "starting", "running" -> "任务运行中"
-                        "completed" -> "任务完成"
-                        "failed", "create_failed" -> "任务失败"
-                        "cancelled" -> "任务已取消"
-                        else -> "任务状态待同步"
-                    })
-                    Text(task.prompt)
-                    if (task.summary.isNotBlank()) Text(task.summary)
-                    if (task.taskId.isNotBlank() && task.status in setOf("awaiting_approval", "starting", "running", "unknown")) {
-                        FjkPressButton(onClick = { onCancelTask(task.taskId) }) { Text("取消") }
-                    }
-                    if (task.status in setOf("completed", "failed")) Text("花费 $${task.cost} · ${task.elapsedMs / 1000} 秒 · ${task.branch}")
-                    if (task.status in setOf("create_failed", "unknown") && task.taskId.isBlank()) {
-                        FjkPressButton(onClick = { onRetryTask(task.requestId) }) { Text("重试") }
-                    }
-                }
-            }
-        }
         Surface(
             modifier = Modifier.fillMaxWidth(),
             color = MaterialTheme.colorScheme.surface,

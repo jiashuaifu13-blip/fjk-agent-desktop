@@ -84,10 +84,10 @@ private fun RemoteApp(tokens: TokenStore) {
             kotlinx.coroutines.delay(4000)
         }
     }
-    LaunchedEffect(state, taskOutcomes.keys) {
+    LaunchedEffect(state) {
         while (state == RemoteSession.State.READY) {
-            remote.refreshTaskOutcomes()
             kotlinx.coroutines.delay(3000)
+            remote.refreshTaskOutcomes()
         }
     }
     LaunchedEffect(state) {

@@ -54,9 +54,15 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
             if (task.taskId.isBlank() || task.status in setOf("completed", "failed", "cancelled", "denied")) continue
             try {
                 val result = invokeTask("fjk_task_pending", JSONObject().put("taskId", task.taskId))
-                _taskOutcomes.value = _taskOutcomes.value + (id to task.copy(status = result.getString("status"),
+                val updated = task.copy(status = result.getString("status"),
                     summary = result.optString("summary"), cost = result.optDouble("costUsd", 0.0),
-                    elapsedMs = result.optLong("elapsedMs"), branch = result.optString("branch")))
+                    elapsedMs = result.optLong("elapsedMs"), branch = result.optString("branch"))
+                val current = _taskOutcomes.value[id] ?: continue
+                // Ignore stale responses and publish only visible task content changes.
+                if (current != task) continue
+                if (current.taskId != updated.taskId || current.status != updated.status || current.summary != updated.summary) {
+                    _taskOutcomes.value = _taskOutcomes.value + (id to updated)
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { _error.value = e.message }
         }
