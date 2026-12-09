@@ -572,7 +572,7 @@ setTimeout(()=>{
   const registry=[];plugin.register({pluginConfig:config,registerTool:(factory,opts)=>registry.push({factory,opts})})
   const optionalTools=registry.filter(x=>x.opts.name!=='fjk_task_pending')
   // pending 必须是常驻（非 optional），否则 tools.invoke 调不到；其余三个保持 optional。
-  check('插件注册 6 个工具且 pending 常驻',registry.length===6 && optionalTools.length===5 && optionalTools.every(x=>x.opts.optional===true))
+  check('插件注册 7 个工具且 pending 常驻',registry.length===7 && optionalTools.length===6 && optionalTools.every(x=>x.opts.optional===true))
   const phoneApprove=registry.find(x=>x.opts.name==='fjk_task_approve').factory(direct)
   const phoneResponse=await phoneApprove.execute('test-rpc',plugArgs)
   check('宿主契约替身：tools.invoke 对应执行签名可批准',phoneResponse.details.approvalState==='approved',phoneResponse)
@@ -584,6 +584,15 @@ setTimeout(()=>{
   check('插件 deny 可调用',phoneDeny.approvalState==='denied')
   const outcome=await dispatch('fjk_task_pending',{taskId:plugTask.taskId},direct,config)
   check('插件可查终态结果、花费、耗时和分支',outcome.status==='completed' && outcome.summary.length<=400 && typeof outcome.costUsd==='number' && outcome.elapsedMs>=0 && typeof outcome.branch==='string',outcome)
+  for(const [id,at,prompt] of [['p1_list_old','2099-01-01T00:00:00.000Z','old'],['p1_list_mid','2100-01-01T00:00:00.000Z','middle'],['p1_list_new','2101-01-01T00:00:00.000Z','x'.repeat(140)]]) {
+    atomicJson(path.join(LOGS,id+'.json'),{v:2,id,status:'completed',createdAt:at,startedAt:at,startedAtMs:Date.parse(at),endedAt:at,endedAtMs:Date.parse(at)+1000,prompt,workFolder:WORK,permissionMode:'plan',usage:{inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0},tail:'test tail',runnerConfig:{secret:'must not escape'},configDir:'internal'})
+  }
+  const listed=await dispatch('fjk_task_list',{limit:2},direct,config)
+  check('P1 任务列表按创建时间倒序且限制条数',listed.ok && listed.tasks.length===2 && listed.tasks[0].taskId==='p1_list_new' && listed.tasks[1].taskId==='p1_list_mid',listed)
+  check('P1 任务列表不泄漏内部字段',listed.tasks.every(t=>!('runnerConfig' in t)&&!('configDir' in t)&&!('approvalDeviceId' in t)))
+  const fullList=await dispatch('fjk_task_list',{limit:50},direct,config)
+  check('P1 终态任务保留在历史列表',fullList.tasks.some(t=>t.taskId===plugTask.taskId&&t.status==='completed'))
+  check('P1 任务列表提示词和日志尾按规格截断',listed.tasks[0].prompt.length===120&&listed.tasks[0].tail.length<=400)
   const createConfig={...config}
   const savedEnv={}
   for(const [k,v] of Object.entries({...env,FJK_TASK_DEFAULT_WORKSPACE:WORK,FJK_TASK_WORKTREE_ROOT:WT_ROOT,CLAUDE_CONFIG_DIR:path.join(WORK,'claude-config')})) {savedEnv[k]=process.env[k];process.env[k]=v}

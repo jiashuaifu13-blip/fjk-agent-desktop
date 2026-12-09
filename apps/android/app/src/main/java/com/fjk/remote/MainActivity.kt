@@ -26,6 +26,7 @@ import com.fjk.remote.ui.ApprovalSheet
 import com.fjk.remote.ui.ChatScreen
 import com.fjk.remote.ui.ConnectScreen
 import com.fjk.remote.ui.SessionListScreen
+import com.fjk.remote.ui.TasksScreen
 import com.fjk.remote.ui.components.FjkPageEntrance
 import com.fjk.remote.ui.components.LocalFjkRestoringChat
 import kotlinx.coroutines.CancellationException
@@ -75,6 +76,7 @@ private fun RemoteApp(tokens: TokenStore) {
     var uiError by remember { mutableStateOf<String?>(null) }
     var dismissedApproval by remember { mutableStateOf<String?>(null) }
     var pendingTasks by remember { mutableStateOf<List<RemoteSession.PendingTask>>(emptyList()) }
+    var taskSummaries by remember { mutableStateOf<List<RemoteSession.TaskSummary>>(emptyList()) }
     LaunchedEffect(remote) {
         if (!tokens.deviceToken.isNullOrBlank() && !tokens.gatewayToken.isNullOrBlank()) remote.connect()
     }
@@ -100,6 +102,12 @@ private fun RemoteApp(tokens: TokenStore) {
             uiError = null
             try { action() } catch (e: CancellationException) { throw e } catch (e: Exception) { uiError = e.message ?: "操作失败" }
             finally { busy = false }
+        }
+    }
+    LaunchedEffect(page, state) {
+        if (page == "tasks" && state == RemoteSession.State.READY) {
+            try { taskSummaries = remote.taskList() } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { uiError = e.message ?: "任务列表读取失败" }
         }
     }
     Box(Modifier.fillMaxSize()) {
@@ -140,8 +148,16 @@ private fun RemoteApp(tokens: TokenStore) {
                                 guarded { remote.openSession(key) }
                             } else uiError = "连接恢复中，请稍后操作"
                         },
+                        onTasks = { page = "tasks" },
                         onDisconnect = { remote.disconnect() },
                         error = uiError ?: remoteError
+                    )
+                    "tasks" -> TasksScreen(
+                        tasks = taskSummaries,
+                        busy = busy,
+                        error = uiError ?: remoteError,
+                        onRefresh = { guarded { taskSummaries = remote.taskList() } },
+                        onBack = { page = "sessions" }
                     )
                     "chat" -> ChatScreen(
                         sessionKey = currentKey,

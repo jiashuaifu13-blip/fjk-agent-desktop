@@ -37,6 +37,7 @@ import com.fjk.remote.ui.components.FjkSessionSkeleton
 fun SessionListScreen(
     sessions: List<RemoteSession.SessionEntry>,
     onRefresh: () -> Unit,
+    onTasks: () -> Unit = {},
     onChoose: (String) -> Unit,
     onDisconnect: () -> Unit,
     error: String? = null
@@ -73,12 +74,17 @@ fun SessionListScreen(
                 Text("刷新会话")
             }
             OutlinedButton(
-                onClick = onDisconnect,
+                onClick = onTasks,
                 modifier = Modifier.weight(1f).height(FjkTokens.Size.buttonHeight),
                 shape = RoundedCornerShape(FjkTokens.Radius.button)
             ) {
-                Text("断开连接")
+                Text("任务")
             }
+            OutlinedButton(
+                onClick = onDisconnect,
+                modifier = Modifier.weight(1f).height(FjkTokens.Size.buttonHeight),
+                shape = RoundedCornerShape(FjkTokens.Radius.button)
+            ) { Text("断开连接") }
         }
 
         if (!error.isNullOrBlank()) {

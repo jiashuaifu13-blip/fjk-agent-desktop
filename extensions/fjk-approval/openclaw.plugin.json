@@ -1,10 +1,10 @@
 {
   "id": "fjk-approval",
   "name": "FJK Task Approval",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Per-run phone approval with disk-backed one-time consumption",
   "activation": {"onStartup": true},
-  "contracts": {"tools": ["fjk_task_approve", "fjk_task_deny", "fjk_task_run", "fjk_task_pending", "fjk_task_create", "fjk_task_cancel"]},
+  "contracts": {"tools": ["fjk_task_approve", "fjk_task_deny", "fjk_task_run", "fjk_task_pending", "fjk_task_create", "fjk_task_cancel", "fjk_task_list"]},
   "configSchema": {
     "type": "object",
     "additionalProperties": false,

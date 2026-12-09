@@ -36,6 +36,38 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
     data class TaskOutcome(val requestId: String, val prompt: String, val sessionKey: String,
         val taskId: String = "", val status: String = "preparing", val summary: String = "",
         val cost: Double = 0.0, val elapsedMs: Long = 0, val branch: String = "")
+    data class TaskSummary(
+        val taskId: String,
+        val status: String,
+        val prompt: String,
+        val createdAt: String,
+        val endedAt: String?,
+        val elapsedMs: Long,
+        val cost: Double,
+        val branch: String?,
+        val workFolder: String,
+        val permissionMode: String,
+        val tail: String
+    )
+    suspend fun taskList(limit: Int = 20): List<TaskSummary> = withContext(Dispatchers.IO) {
+        require(limit in 1..50) { "任务列表数量必须为 1 到 50" }
+        val result = invokeTask("fjk_task_list", JSONObject().put("limit", limit))
+        val tasks = result.optJSONArray("tasks") ?: return@withContext emptyList()
+        buildList {
+            for (index in 0 until tasks.length()) {
+                val item = tasks.optJSONObject(index) ?: continue
+                add(TaskSummary(
+                    taskId = item.optString("taskId"), status = item.optString("status"),
+                    prompt = item.optString("prompt"), createdAt = item.optString("createdAt"),
+                    endedAt = item.optString("endedAt").takeIf { it.isNotBlank() && it != "null" },
+                    elapsedMs = item.optLong("elapsedMs"), cost = item.optDouble("cost", 0.0),
+                    branch = item.optString("branch").takeIf { it.isNotBlank() && it != "null" },
+                    workFolder = item.optString("workFolder"), permissionMode = item.optString("permissionMode"),
+                    tail = item.optString("tail")
+                ))
+            }
+        }
+    }
     private val taskRequests = runCatching { JSONObject(tokens.taskRequests ?: "{}") }.getOrDefault(JSONObject())
     private val _taskOutcomes = MutableStateFlow<Map<String, TaskOutcome>>(buildMap {
         for (id in taskRequests.keys()) {

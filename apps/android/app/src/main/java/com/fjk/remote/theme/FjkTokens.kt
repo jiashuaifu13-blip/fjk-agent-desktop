@@ -34,6 +34,7 @@ object FjkTokens {
         val connectButtonHeight = 54.dp
         val brandMark = 42.dp
         val messageMaxWidthFraction = 0.88f
+        val logPanelMaxHeight = 220.dp
     }
 
     object Motion {
