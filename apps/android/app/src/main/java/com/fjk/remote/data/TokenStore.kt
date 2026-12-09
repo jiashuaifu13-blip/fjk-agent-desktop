@@ -61,4 +61,8 @@ class TokenStore(context: Context) {
     var gatewayToken: String?
         get() = load("gateway")
         set(value) = save("gateway", value.orEmpty())
+
+    var taskRequests: String?
+        get() = load("taskRequests")
+        set(value) = save("taskRequests", value.orEmpty())
 }

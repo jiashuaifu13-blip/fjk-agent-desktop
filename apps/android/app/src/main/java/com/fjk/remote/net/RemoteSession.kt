@@ -33,6 +33,50 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
     val sessions = _sessions.asStateFlow()
     private val _chat = MutableStateFlow<List<ChatLine>>(emptyList())
     val chat = _chat.asStateFlow()
+    data class TaskOutcome(val requestId: String, val prompt: String, val sessionKey: String,
+        val taskId: String = "", val status: String = "preparing", val summary: String = "",
+        val cost: Double = 0.0, val elapsedMs: Long = 0, val branch: String = "")
+    private val taskRequests = runCatching { JSONObject(tokens.taskRequests ?: "{}") }.getOrDefault(JSONObject())
+    private val _taskOutcomes = MutableStateFlow<Map<String, TaskOutcome>>(buildMap {
+        for (id in taskRequests.keys()) {
+            val item = taskRequests.getJSONObject(id)
+            put(id, TaskOutcome(id, item.getString("prompt"), item.getString("sessionKey"), item.optString("taskId"), "unknown"))
+        }
+    })
+    val taskOutcomes = _taskOutcomes.asStateFlow()
+
+    private suspend fun invokeTask(name: String, args: JSONObject): JSONObject {
+        val response = protocol.request("tools.invoke", JSONObject().put("name", name).put("args", args))
+        val output = response.optJSONObject("output") ?: error("任务响应缺失")
+        val details = output.optJSONObject("details") ?: run {
+            val content = output.optJSONArray("content")
+            JSONObject(content?.optJSONObject(0)?.optString("text") ?: output.optString("content"))
+        }
+        if (details.has("error")) error(details.optString("code") + ": " + details.optString("error"))
+        return details
+    }
+
+    suspend fun retryTask(requestId: String) = withContext(Dispatchers.Main.immediate) {
+        val item = taskRequests.getJSONObject(requestId)
+        val old = _taskOutcomes.value.getValue(requestId)
+        _taskOutcomes.value = _taskOutcomes.value + (requestId to old.copy(status = "preparing", summary = ""))
+        try {
+            val result = invokeTask("fjk_task_create", JSONObject().put("requestId", requestId).put("prompt", item.getString("prompt")))
+            item.put("taskId", result.getString("taskId"))
+            tokens.taskRequests = taskRequests.toString()
+            _taskOutcomes.value = _taskOutcomes.value + (requestId to old.copy(taskId = result.getString("taskId"), status = result.getString("status")))
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            _taskOutcomes.value = _taskOutcomes.value + (requestId to old.copy(status = "create_failed", summary = e.message.orEmpty()))
+            throw e
+        }
+    }
+
+    private fun taskPrompt(text: String): String? {
+        val normalized = text.replace('\u3000', ' ').trim()
+        val match = Regex("^(?:/task\\s+|派活[：:]\\s*|让\\s+Claude(?:\\s+Code)?\\s+)(.+)$", RegexOption.IGNORE_CASE).matchEntire(normalized)
+        return match?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+    }
     private val _approvals = MutableStateFlow<List<Approval>>(emptyList())
     val approvals = _approvals.asStateFlow()
     private val _events = MutableSharedFlow<GatewayFrame.Event>(extraBufferCapacity = 64)
@@ -368,6 +412,15 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
             check(_state.value == State.READY) { "连接恢复中，请稍后发送" }
             val key = currentKey ?: error("请先选择会话")
             require(text.isNotBlank()) { "消息不能为空" }
+            val task = taskPrompt(text)
+            if (task != null) {
+                val requestId = UUID.randomUUID().toString()
+                taskRequests.put(requestId, JSONObject().put("prompt", task).put("sessionKey", key))
+                tokens.taskRequests = taskRequests.toString()
+                _taskOutcomes.value = _taskOutcomes.value + (requestId to TaskOutcome(requestId, task, key))
+                retryTask(requestId)
+                return@withContext
+            }
             batcher.flush()
             val epoch = historyEpoch
             val revision = runRevision
