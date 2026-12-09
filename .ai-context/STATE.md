@@ -826,7 +826,37 @@ ROUND_ANDROID-DEVICE-APPROVAL（2026-12-08 深夜，手机端设备身份 + 批�
 - 未做/待续：桌面端批准 UI；任务完成后把 ✅ 进度写回会话（需 Agent 侧配合）；卡片错误码细分；
   本轮诊断用的 `files/pending-raw.txt` 等落盘日志后续可移除。
 
-STAGE_REMAINING（此阶段还差什么，按依赖排序）:1. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
+ROADMAP-A（2026-12-09 定稿，当前目标：一个人用手机遥控一个工人、一次一件事）:
+- 范围决策（用户已确认）：**不做多任务并发/跨任务依赖**；规划与拆解全部交给 Claude Code 原生能力，
+  我们的层只做控制面（启动/预算/隔离/批准/落盘/投递）。Agent 不该是派活决策者。
+- 已具备（不计入待办）：fjk-task v0.3.0 控制面、worktree 隔离、预算/轮次/超时、状态落盘与跨重启、
+  会话续跑 API、手机签名设备身份（Ed25519/i2p）、手机批准卡与 `fjk_task_pending`、批准→执行→完成端到端已实测。
+
+P0 收口（≈1.5 天，做完=可日常使用）:
+  P0-1 硬路由：手机/桌面发指令直接走 `task_start`→`task_run`，Agent 退出派活路径（只做翻译与转述）。
+       验收：一句「让 Claude …」在手机上不经过 Agent 决策即可产生 taskId；Agent 不再自行 exec 探查。
+  P0-2 结果回写：任务终态（completed/failed + 结论 + 花费 + 分支）出现在会话里或客户端结果卡。
+       验收：手机在任务结束后 5 秒内可见结论，不依赖模型转述。
+  P0-3 取消与过期清理：手机一键 `task_cancel`；过期待批任务自动清理（含卡片消失）。
+       验收：取消后进程树内无残留；过期任务不再出现在 pending 列表。
+
+P1 可用性（≈2 天，做完=顺手）:
+  P1-1 任务列表/详情页：历史任务、耗时、花费、分支、日志尾、worktree 改动摘要。
+  P1-2 续跑入口：`task_continue` 手机入口；提权必须重新批准。
+  P1-3 桌面端对齐：设备身份 + 批准 UI（能力等同手机）。
+
+P2 可靠性（≈1 天，做完=放心）:
+  P2-1 崩溃/重启自愈：worker 存活检测、interrupted 状态收敛。
+  P2-2 保留策略 + 审计：状态文件按天数/数量清理；谁批准、花了多少、改了什么可查。
+  P2-3 补丁重装：npm 升级后一键重打 `claude-code-mcp` 权限补丁。
+
+P3 产品化（≈3 天，做完=可分发）:
+  P3-1 去硬编码（D:\pet-desp / D:\ClaudeData 配置化）+ MSI/签名/自动更新 + 干净机器验收。
+  P3-2 中继生产项：deviceToken 真机验证、nginx 日志脱敏、配对端点限流。
+
+- 当前 HEAD 已推送：`568e225`。下一步开工点：**P0-1 硬路由**（也是 12-08 两次失败的直接根因）。
+
+STAGE_REMAINING（此阶段还差什么，按依赖排序）:. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
    手机端入口的中继回传未单独验证（同一 Agent 会话，只差中继一段）。
 2. ✅ 已完成：`D:\ClaudeData\settings.json` 三个 `[1M]` 别名已改成 `deepseek-v4.1-flash`。
 2b. ✅ 已完成（`00aa515`）：patch 脚本去掉 `--dangerously-skip-permissions`，改 `--permission-mode`（默认 plan），
