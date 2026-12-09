@@ -31,6 +31,17 @@ D:\Android\gradle\gradle-8.7\bin\gradle.bat assembleDebug
 - 桌面端若要构建，需先 `npm install`（`apps/desktop`）。
 - 不要安装新的 npm / Gradle 依赖。
 
+## 2.5 读文件必须显式 UTF-8（否则中文全是乱码）
+
+本机只有 Windows PowerShell 5.1，`Get-Content` 默认按 GBK 解码 UTF-8 文件 → 你会看到 `鈥?` 这类乱码。
+
+**读任何中文文件，必须用下面这条命令，不要用 `Get-Content -Raw`：**
+
+```powershell
+powershell -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; [IO.File]::ReadAllText('AGENTS.md',[Text.Encoding]::UTF8)"
+```
+
+把路径换成目标文件即可。若输出仍乱码，说明宿主把 stdout 按 GBK 解码，改为在命令里把内容包成 base64 再解码，或直接问维护方要纯文本。
 ## 3. 绝对禁区
 
 1. 不碰 `~/.openclaw/**`（网关配置、插件安装目录）、`D:\ClaudeData/**`、`%APPDATA%\com.fjk.agent\tasks/**`。
