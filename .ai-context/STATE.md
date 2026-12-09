@@ -2,7 +2,7 @@
 
 STATE_ID: 20261209-1230
 STATE_TOKEN: FJK-2F9C4A71
-HEAD_AT_SYNC: 2dff01d
+HEAD_AT_SYNC: 40ae0eb
 UPDATED: 2026-12-09T12:30+08:00
 TASK: Roadmap-A 已定稿（P0 收口 / P1 可用性 / P2 可靠性 / P3 产品化）；
       手机签名设备身份 + 批准卡端到端已通；当前阶段 **P0-1 硬路由**（方案评审中）。
