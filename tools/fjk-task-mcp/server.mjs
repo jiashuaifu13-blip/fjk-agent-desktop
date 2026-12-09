@@ -550,8 +550,9 @@ function startTask(args) {
 }
 
 function assertIdle(exceptId) {
-  const live=allTasks(LOG_DIR).find(t=>t.id!==exceptId && LIVE.has(t.status) &&
-    (t.status==='starting' || pidAlive(t.pid) || pidAlive(t.workerPid)))
+  const live=allTasks(LOG_DIR).find(t=>t.id!==exceptId && (
+    (t.route==='hard' && t.status==='awaiting_approval' && Date.parse(t.approvalExpiresAt)>Date.now()) ||
+    (LIVE.has(t.status) && (t.status==='starting' || pidAlive(t.pid) || pidAlive(t.workerPid)))))
   if(live) throw fault('TASK_BUSY',`TASK_BUSY: ${live.id}`)
 }
 function assertLatest(task) {
@@ -586,10 +587,11 @@ function buildCliArgs(task) {
   const template=task.runnerConfig?.argsTemplate ?? ARGS_TEMPLATE
   return template ? template.flatMap(part => part==='{{cliArgs}}' ? base : [part==='{{prompt}}'?task.prompt:part]) : base
 }
-async function runTask(args) {
+async function runTask(args, origin='mcp') {
   let task
   withLock(LOG_DIR,()=>{
     task=getTask(args.taskId)
+    if(task.route==='hard' && origin!=='phone-control-plane') throw fault('CONTROL_PLANE_REQUIRED')
     if(task.approvalState==='consumed' || LIVE.has(task.status) || ['completed','failed'].includes(task.status)) return
     if(task.status!=='awaiting_approval') throw fault('APPROVAL_NOT_PENDING')
     assertIdle(task.id)
@@ -978,7 +980,7 @@ if(workerIndex>=0) {
     log(e);process.exitCode=1
   }
 } else if(runIndex>=0) {
-  try {console.log(JSON.stringify(await runTask({taskId:process.argv[runIndex+1]})))}
+  try {console.log(JSON.stringify(await runTask({taskId:process.argv[runIndex+1]},'phone-control-plane')))}
   catch(e) {console.log(JSON.stringify({code:e.code||'ERROR',error:e.message}));process.exitCode=1}
 } else {
   const rl=readline.createInterface({input:process.stdin})
