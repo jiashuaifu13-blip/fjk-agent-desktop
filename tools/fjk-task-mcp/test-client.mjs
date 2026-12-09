@@ -562,7 +562,9 @@ setTimeout(()=>{
   check('插件他设备拒绝',(await dispatch('fjk_task_approve',plugArgs,{...direct,approvalReviewerDeviceIds:['other']},config)).code==='DEVICE_MISMATCH')
   check('参数无法冒充设备',(await dispatch('fjk_task_approve',{...plugArgs,deviceId:'self-test-phone'},direct,config)).code==='INVALID_ARGUMENT')
   const registry=[];plugin.register({pluginConfig:config,registerTool:(factory,opts)=>registry.push({factory,opts})})
-  check('JS 插件注册固定三个工具',registry.length===3 && registry.every(x=>x.opts.optional===true))
+  const optionalTools=registry.filter(x=>x.opts.name!=='fjk_task_pending')
+  // pending 必须是常驻（非 optional），否则 tools.invoke 调不到；其余三个保持 optional。
+  check('插件注册 4 个工具且 pending 常驻',registry.length===4 && optionalTools.length===3 && optionalTools.every(x=>x.opts.optional===true))
   const phoneApprove=registry.find(x=>x.opts.name==='fjk_task_approve').factory(direct)
   const phoneResponse=await phoneApprove.execute('test-rpc',plugArgs)
   check('宿主契约替身：tools.invoke 对应执行签名可批准',phoneResponse.details.approvalState==='approved',phoneResponse)
