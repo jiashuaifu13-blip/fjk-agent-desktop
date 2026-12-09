@@ -1,10 +1,11 @@
 # STATE（动态，状态变化时更新）
 
-STATE_ID: 20261206-1755
-HEAD_AT_SYNC: 490056b
-UPDATED: 2026-12-06T17:55+08:00
-TASK: 手机端 UI 改造 Batch 1/2A 已落地；当前主线「项目 Agent 作中枢 → 派工给本地 Claude Code」，
-      MCP 已注册可探活但端到端未验证（详见 ROUND_REMOTE-BRAIN-MCP）
+STATE_ID: 20261209-1211
+HEAD_AT_SYNC: 2dff01d
+UPDATED: 2026-12-09T12:11+08:00
+TASK: Roadmap-A 已定稿（P0 收口 / P1 可用性 / P2 可靠性 / P3 产品化）；
+      手机签名设备身份 + 批准卡端到端已通；当前阶段 **P0-1 硬路由**（方案评审中）。
+NOTE: 本文件的 HEAD 以头部 HEAD_AT_SYNC 为唯一权威；正文其他位置出现的历史 hash 仅代表当时状态。
 
 DONE:
 - P1-001 Gateway 通道（Rust）
@@ -854,7 +855,7 @@ P3 产品化（≈3 天，做完=可分发）:
   P3-1 去硬编码（D:\pet-desp / D:\ClaudeData 配置化）+ MSI/签名/自动更新 + 干净机器验收。
   P3-2 中继生产项：deviceToken 真机验证、nginx 日志脱敏、配对端点限流。
 
-- 当前 HEAD 已推送：`568e225`。下一步开工点：**P0-1 硬路由**（也是 12-08 两次失败的直接根因）。
+- 当前 HEAD 以文件头 `HEAD_AT_SYNC` 为准（历史 hash 不再写进正文）。下一步开工点：**P0-1 硬路由**（也是 12-08 两次失败的直接根因）。
 
 STAGE_REMAINING（此阶段还差什么，按依赖排序）:. ✅ 已完成（2026-12-06 20:00）：本地网关直连的 Agent → `claude_code` → 本地 Claude Code 打通（36.7 s，isError=false）。
    手机端入口的中继回传未单独验证（同一 Agent 会话，只差中继一段）。
