@@ -34,6 +34,7 @@ import { useVirtualMessages } from '../hooks/useVirtualMessages'
 import { PersonaCard } from './PersonaCard'
 import { GuardCard } from './GuardCard'
 import { RemoteCard } from './RemoteCard'
+import { TaskApprovalCard } from './TaskApprovalCard'
 import { ModelStatusCard } from './ModelStatusCard'
 import { MemoryCard } from './MemoryCard'
 import { MusicPlayer } from './MusicPlayer'
@@ -853,6 +854,7 @@ export function DesktopTerminal() {
 
             <MemoryCard />
             <RemoteCard />
+            <TaskApprovalCard />
             <ModelStatusCard />
 
             <VoiceCard />

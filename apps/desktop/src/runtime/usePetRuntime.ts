@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { classifyChatError } from '../chat/chatError'
 import type { RefObject } from 'react'
 import { PetDataLoader } from '../pet/PetDataLoader.js'
@@ -132,6 +132,14 @@ export interface SessionListItem {
   updatedAt: number | null
 }
 
+export interface TaskApprovalSummary {
+  taskId: string
+  prompt: string
+  workFolder: string
+  budgetUsd: number
+  permissionMode: string
+}
+
 export interface SessionListItem {
   key: string
   sessionId: string | null
@@ -183,6 +191,7 @@ export interface PetRuntime {
   error: string | null
   mode: 'mock' | 'gateway'
   gatewayStatus: GatewayStatus
+  fetchPendingTaskApprovals(): Promise<TaskApprovalSummary[]>
 
   runtimeLogs: RuntimeLogEntry[]
   clearRuntimeLogs(): void
@@ -3306,6 +3315,36 @@ export function usePetRuntime(
     })
   }
 
+  const fetchPendingTaskApprovals = useCallback(async (): Promise<TaskApprovalSummary[]> => {
+    const gateway = gatewayClientRef.current
+    if (!gateway) return []
+    const response = await gateway.send('tools.invoke', { name: 'fjk_task_pending', args: {} }) as Record<string, unknown>
+    const envelope = response && typeof response === 'object' ? response : {}
+    const output = envelope.output && typeof envelope.output === 'object' ? envelope.output as Record<string, unknown> : envelope
+    let details = output.details && typeof output.details === 'object' ? output.details as Record<string, unknown> : output
+    if (!Array.isArray(details.tasks)) {
+      const content = output.content
+      const text = Array.isArray(content)
+        ? (content.find((part) => part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') as { text: string } | undefined)?.text
+        : typeof content === 'string' ? content : undefined
+      if (text) {
+        try { details = JSON.parse(text) as Record<string, unknown> } catch { return [] }
+      }
+    }
+    return Array.isArray(details.tasks) ? details.tasks.flatMap((item): TaskApprovalSummary[] => {
+      if (!item || typeof item !== 'object') return []
+      const task = item as Record<string, unknown>
+      if (typeof task.taskId !== 'string') return []
+      return [{
+        taskId: task.taskId,
+        prompt: typeof task.prompt === 'string' ? task.prompt : '',
+        workFolder: typeof task.workFolder === 'string' ? task.workFolder : '',
+        budgetUsd: typeof task.budgetUsd === 'number' ? task.budgetUsd : 0,
+        permissionMode: typeof task.permissionMode === 'string' ? task.permissionMode : 'plan',
+      }]
+    }) : []
+  }, [])
+
   return {
     approval,
     policyInfo,
@@ -3331,6 +3370,7 @@ export function usePetRuntime(
     error,
     mode,
     gatewayStatus,
+    fetchPendingTaskApprovals,
 
     runtimeLogs,
     clearRuntimeLogs,
