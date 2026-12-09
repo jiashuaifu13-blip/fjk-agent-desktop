@@ -570,9 +570,11 @@ setTimeout(()=>{
   check('插件他设备拒绝',(await dispatch('fjk_task_approve',plugArgs,{...direct,approvalReviewerDeviceIds:['other']},config)).code==='DEVICE_MISMATCH')
   check('参数无法冒充设备',(await dispatch('fjk_task_approve',{...plugArgs,deviceId:'self-test-phone'},direct,config)).code==='INVALID_ARGUMENT')
   const registry=[];plugin.register({pluginConfig:config,registerTool:(factory,opts)=>registry.push({factory,opts})})
-  const optionalTools=registry.filter(x=>x.opts.name!=='fjk_task_pending')
+  const originalTools=registry.filter(x=>!['fjk_task_list','fjk_task_continue'].includes(x.opts.name))
+  const optionalTools=originalTools.filter(x=>x.opts.name!=='fjk_task_pending')
   // pending 必须是常驻（非 optional），否则 tools.invoke 调不到；其余三个保持 optional。
-  check('插件注册 7 个工具且 pending 常驻',registry.length===7 && optionalTools.length===6 && optionalTools.every(x=>x.opts.optional===true))
+  check('原有 6 个插件工具保持注册且 pending 常驻',originalTools.length===6 && optionalTools.length===5 && optionalTools.every(x=>x.opts.optional===true))
+  check('P1 续跑与任务列表工具已注册',registry.length===8&&registry.some(x=>x.opts.name==='fjk_task_continue')&&registry.some(x=>x.opts.name==='fjk_task_list'))
   const phoneApprove=registry.find(x=>x.opts.name==='fjk_task_approve').factory(direct)
   const phoneResponse=await phoneApprove.execute('test-rpc',plugArgs)
   check('宿主契约替身：tools.invoke 对应执行签名可批准',phoneResponse.details.approvalState==='approved',phoneResponse)
@@ -593,10 +595,22 @@ setTimeout(()=>{
   const fullList=await dispatch('fjk_task_list',{limit:50},direct,config)
   check('P1 终态任务保留在历史列表',fullList.tasks.some(t=>t.taskId===plugTask.taskId&&t.status==='completed'))
   check('P1 任务列表提示词和日志尾按规格截断',listed.tasks[0].prompt.length===120&&listed.tasks[0].tail.length<=400)
+  check('P1 任务详情保留完整提示词',listed.tasks[0].fullPrompt.length===140)
   const createConfig={...config}
   const savedEnv={}
   for(const [k,v] of Object.entries({...env,FJK_TASK_DEFAULT_WORKSPACE:WORK,FJK_TASK_WORKTREE_ROOT:WT_ROOT,CLAUDE_CONFIG_DIR:path.join(WORK,'claude-config')})) {savedEnv[k]=process.env[k];process.env[k]=v}
   try {
+    const continueParent=await prepared(b,'normal')
+    approve(continueParent);await call(b,'task_run',{taskId:continueParent.taskId});const continueParentDone=await waitDone(b,continueParent.taskId)
+    const beforeContinue=count()
+    const continued=await dispatch('fjk_task_continue',{taskId:continueParent.taskId,prompt:'continue from phone',permissionMode:'acceptEdits'},direct,createConfig)
+    check('P1 续跑返回硬路由待批准且不 spawn',continued.status==='awaiting_approval'&&continued.route==='hard'&&count()===beforeContinue,continued)
+    check('P1 续跑沿用会话和工作区并按显式选择提权',continued.parentTaskId===continueParent.taskId&&continued.resumeSessionId===continueParentDone.sessionId&&continued.workFolder===continueParent.workFolder&&continued.permissionMode==='acceptEdits')
+    check('P1 续跑任务经 MCP task_run 被拒', (await call(b,'task_run',{taskId:continued.taskId})).code==='CONTROL_PLANE_REQUIRED'&&count()===beforeContinue)
+    approve(continued)
+    const continuedRun=await dispatch('fjk_task_run',{taskId:continued.taskId},direct,createConfig)
+    const continuedDone=await waitDone(b,continued.taskId)
+    check('P1 续跑任务经手机 task_run 启动',!continuedRun.error&&['starting','running','completed'].includes(continuedRun.status)&&continuedDone.status==='completed'&&count()===beforeContinue+1,continuedRun)
     const createArgs={prompt:'hard-create',requestId:'create-test-1',workFolder:WORK}
     const beforeCreate=count()
     const created=await dispatch('fjk_task_create',createArgs,direct,createConfig)

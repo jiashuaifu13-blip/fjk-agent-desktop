@@ -582,7 +582,7 @@ function assertLatest(task) {
   const descendants=allTasks(LOG_DIR).filter(t=>t.parentTaskId===task.id && !['cancelled','denied'].includes(t.status))
   if(descendants.length) throw fault('STALE_TASK','Continue the latest task, or cancel the pending successor first.')
 }
-function continueTask(args) {
+function continueTask(args, metadata={}) {
   const parent=getTask(args.taskId)
   if (parent.sessionState==='unknown' || !parent.sessionId) throw fault('SESSION_UNKNOWN')
   if (parent.sessionState==='closed') throw fault('SESSION_CLOSED')
@@ -592,7 +592,7 @@ function continueTask(args) {
   const cwd=parent.worktree?.path || parent.workFolder
   if(!fs.existsSync(cwd)) throw fault('WORKSPACE_MISSING')
   // startTask's recovery path shares the original directory and resets all per-run permissions/budget.
-  const prepared=startTask({...args,recoveryFromTaskId:parent.id})
+  const prepared=startTask({...args,recoveryFromTaskId:parent.id},metadata)
   const task=getTask(prepared.taskId)
   task.recoveryFromTaskId=null
   task.resumeSessionId=parent.sessionId
@@ -1000,12 +1000,19 @@ const workerIndex=process.argv.indexOf('--worker-task')
 const runIndex=process.argv.indexOf('--run-task')
 const createIndex=process.argv.indexOf('--create-task')
 const cancelIndex=process.argv.indexOf('--cancel-task')
+const continueIndex=process.argv.indexOf('--continue-task')
 if(cancelIndex>=0) {
   try {console.log(JSON.stringify(await cancelAndVerify({taskId:process.argv[cancelIndex+1]})))}
   catch(e) {console.log(JSON.stringify({code:e.code||'ERROR',error:e.message}));process.exitCode=1}
 } else if(createIndex>=0) {
   try {console.log(JSON.stringify(createHardTask(JSON.parse(fs.readFileSync(process.argv[createIndex+1],'utf8')))))}
   catch(e) {console.log(JSON.stringify({code:e.code||'ERROR',error:e.message}));process.exitCode=1}
+} else if(continueIndex>=0) {
+  try {
+    const prompt=fs.readFileSync(process.argv[continueIndex+2],'utf8')
+    const permissionMode=process.env.FJK_TASK_PERMISSION_MODE||'plan'
+    console.log(JSON.stringify(withLock(LOG_DIR,()=>continueTask({taskId:process.argv[continueIndex+1],prompt,permissionMode},{route:'hard'}))))
+  } catch(e) {console.log(JSON.stringify({code:e.code||'ERROR',error:e.message}));process.exitCode=1}
 } else if(workerIndex>=0) {
   try {
     const workerTaskId=process.argv[workerIndex+1]

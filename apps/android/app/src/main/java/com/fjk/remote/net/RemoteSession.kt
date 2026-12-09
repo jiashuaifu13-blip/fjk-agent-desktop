@@ -40,6 +40,7 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         val taskId: String,
         val status: String,
         val prompt: String,
+        val fullPrompt: String,
         val createdAt: String,
         val endedAt: String?,
         val elapsedMs: Long,
@@ -58,7 +59,7 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
                 val item = tasks.optJSONObject(index) ?: continue
                 add(TaskSummary(
                     taskId = item.optString("taskId"), status = item.optString("status"),
-                    prompt = item.optString("prompt"), createdAt = item.optString("createdAt"),
+                    prompt = item.optString("prompt"), fullPrompt = item.optString("fullPrompt", item.optString("prompt")), createdAt = item.optString("createdAt"),
                     endedAt = item.optString("endedAt").takeIf { it.isNotBlank() && it != "null" },
                     elapsedMs = item.optLong("elapsedMs"), cost = item.optDouble("cost", 0.0),
                     branch = item.optString("branch").takeIf { it.isNotBlank() && it != "null" },
@@ -79,6 +80,24 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
     suspend fun cancelTask(taskId: String) {
         invokeTask("fjk_task_cancel", JSONObject().put("taskId", taskId))
         refreshTaskOutcomes()
+    }
+
+    suspend fun continueTask(taskId: String, prompt: String, allowEdits: Boolean) = withContext(Dispatchers.Main.immediate) {
+        require(prompt.isNotBlank()) { "续跑说明不能为空" }
+        val result = invokeTask("fjk_task_continue", JSONObject()
+            .put("taskId", taskId)
+            .put("prompt", prompt.trim())
+            .put("permissionMode", if (allowEdits) "acceptEdits" else "plan"))
+        check(result.optString("status") == "awaiting_approval") { "续跑任务未进入待批准状态" }
+        val requestId = UUID.randomUUID().toString()
+        val key = currentKey.orEmpty()
+        taskRequests.put(requestId, JSONObject().put("prompt", prompt.trim()).put("sessionKey", key).put("taskId", result.optString("taskId")))
+        tokens.taskRequests = taskRequests.toString()
+        _taskOutcomes.value = _taskOutcomes.value + (requestId to TaskOutcome(
+            requestId = requestId, prompt = prompt.trim(), sessionKey = key,
+            taskId = result.optString("taskId"), status = result.optString("status")
+        ))
+        result.optString("taskId")
     }
 
     suspend fun refreshTaskOutcomes() = withContext(Dispatchers.Main.immediate) {

@@ -157,7 +157,14 @@ private fun RemoteApp(tokens: TokenStore) {
                         busy = busy,
                         error = uiError ?: remoteError,
                         onRefresh = { guarded { taskSummaries = remote.taskList() } },
-                        onBack = { page = "sessions" }
+                        onBack = { page = "sessions" },
+                        onContinue = { taskId, prompt, allowEdits -> guarded {
+                            remote.continueTask(taskId, prompt, allowEdits)
+                            pendingTasks = remote.pendingTasks()
+                            if (currentKey.isBlank()) currentKey = sessions.firstOrNull()?.key.orEmpty()
+                            if (currentKey.isNotBlank()) remote.openSession(currentKey)
+                            page = "chat"
+                        } }
                     )
                     "chat" -> ChatScreen(
                         sessionKey = currentKey,

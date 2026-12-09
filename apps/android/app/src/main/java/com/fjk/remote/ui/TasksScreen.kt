@@ -16,7 +16,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -39,9 +42,13 @@ fun TasksScreen(
     busy: Boolean,
     error: String?,
     onRefresh: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onContinue: (String, String, Boolean) -> Unit = { _, _, _ -> }
 ) {
     var expandedId by remember { mutableStateOf<String?>(null) }
+    var continuing by remember { mutableStateOf<RemoteSession.TaskSummary?>(null) }
+    var continuationPrompt by remember { mutableStateOf("") }
+    var allowEdits by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().padding(horizontal = FjkTokens.Spacing.lg, vertical = FjkTokens.Spacing.xl)) {
         FjkBrandHeader(title = "任务")
         Spacer(Modifier.height(FjkTokens.Spacing.md))
@@ -68,7 +75,7 @@ fun TasksScreen(
                     ) {
                         Column(Modifier.padding(FjkTokens.Spacing.md), verticalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.xs)) {
                             Text(statusLabel(task.status), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                            Text(task.prompt.ifBlank { "（无提示词）" }, maxLines = if (expanded) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+                                Text((if (expanded) task.fullPrompt else task.prompt).ifBlank { "（无提示词）" }, maxLines = if (expanded) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
                             Text("${duration(task.elapsedMs)} · $${"%.4f".format(task.cost)} · ${task.branch ?: "无分支"}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (expanded) {
                                 Text("工作目录：${task.workFolder}", style = MaterialTheme.typography.bodySmall)
@@ -77,12 +84,31 @@ fun TasksScreen(
                                 Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(FjkTokens.Radius.field)) {
                                     Text(task.tail.ifBlank { "（暂无日志）" }, modifier = Modifier.fillMaxWidth().heightIn(max = FjkTokens.Size.logPanelMaxHeight).verticalScroll(rememberScrollState()).padding(FjkTokens.Spacing.sm), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                                 }
+                                FjkPressButton(onClick = { continuing = task; continuationPrompt = ""; allowEdits = false }) { Text("继续这个任务") }
                             }
                         }
                     }
                 }
             }
         }
+    }
+    continuing?.let { task ->
+        AlertDialog(
+            onDismissRequest = { continuing = null },
+            title = { Text("继续这个任务") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.sm)) {
+                    Text("续跑会复用原 Claude 会话和工作区，并需要在手机上重新批准。")
+                    OutlinedTextField(value = continuationPrompt, onValueChange = { continuationPrompt = it }, label = { Text("本轮要继续做什么") }, minLines = 3)
+                    Row(horizontalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.xs)) {
+                        Checkbox(checked = allowEdits, onCheckedChange = { allowEdits = it })
+                        Text("允许修改文件", modifier = Modifier.padding(top = FjkTokens.Spacing.md))
+                    }
+                }
+            },
+            confirmButton = { FjkPressButton(onClick = { onContinue(task.taskId, continuationPrompt, allowEdits); continuing = null }, enabled = continuationPrompt.isNotBlank()) { Text("创建待批准任务") } },
+            dismissButton = { OutlinedButton(onClick = { continuing = null }) { Text("取消") } }
+        )
     }
 }
 
