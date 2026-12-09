@@ -1,11 +1,11 @@
 # STATE（动态，状态变化时更新）
 
-STATE_ID: 20261209-1230
-STATE_TOKEN: FJK-2F9C4A71
-HEAD_AT_SYNC: 40ae0eb
-UPDATED: 2026-12-09T12:30+08:00
-TASK: Roadmap-A 已定稿（P0 收口 / P1 可用性 / P2 可靠性 / P3 产品化）；
-      手机签名设备身份 + 批准卡端到端已通；当前阶段 **P0-1 硬路由**（方案评审中）。
+STATE_ID: 20261209-2015
+STATE_TOKEN: FJK-P0DONE-20261209
+HEAD_AT_SYNC: 28691c1 (见下一次提交)
+UPDATED: 2026-12-09T20:15+08:00
+TASK: **P0 已完成并真机验证**（硬路由/结果回写/取消与过期清理）；下一阶段 P1（列表、续跑、桌面端批准）。
+      手机签名设备身份 + 批准卡端到端已通；111 项自测全绿。
 NOTE: 本文件的 HEAD 以头部 HEAD_AT_SYNC 为唯一权威；正文其他位置出现的历史 hash 仅代表当时状态。
 
 DONE:
@@ -827,6 +827,30 @@ ROUND_ANDROID-DEVICE-APPROVAL（2026-12-08 深夜，手机端设备身份 + 批�
   用户重新配对一次；教训：不要对用户已登录的 App 做 pm clear。
 - 未做/待续：桌面端批准 UI；任务完成后把 ✅ 进度写回会话（需 Agent 侧配合）；卡片错误码细分；
   本轮诊断用的 `files/pending-raw.txt` 等落盘日志后续可移除。
+
+ROUND_P0-COMPLETE（2026-12-09 晚，P0 收口：硬路由 / 结果回写 / 取消与过期清理，真机验证通过）:
+- 交付方式：Codex 外包（工作区 D:\pet-desp-codex，分支 codex/p0），本人负责验收/部署/真机测试。
+- 提交：04cf569 P0-1a / 4ea060a P0-1b / 9b1e714 P0-1c / 730e1ff P0-2 / 25b0d16 P0-3 / 28691c1 UI 修复，
+  已 ff 合入 main。自测 111 项（原 98 + 新增 13）全绿。
+- 关键设计修正（上一轮回归崩溃的根因）：待批准占用槽位的规则必须收窄到 route==='hard'，
+  否则既有「两个待批准任务并存」的跨实例并发测试无法成立（第二个 task_start 返回 TASK_BUSY，
+  approve(undefined) 抛 INVALID_ID）。详见 .ai-context/P0-SPEC.md 第 0 节。
+- 硬路由链路（已验证）：手机发 /task 、派活：、让 Claude 、让 Claude Code →
+  RemoteSession.sendChat 在 chat.send 之前 return（代码第 438–445 行）→ fjk_task_create →
+  状态落盘 route='hard' → 手机批准 → fjk_task_run（CLI 传 phone-control-plane）→ 真实 claude.exe 执行。
+  MCP task_run 对 route='hard' 返回 CONTROL_PLANE_REQUIRED。
+- 真机证据（%APPDATA%\com.fjk.agent\tasks）：route=hard 且 status 分别为 completed / cancelled / failed；
+  说明创建、批准、执行、取消四条路径都在真实网关上跑通。
+- 部署踩坑：插件 serverPath 指向 D:\pet-desp\tools\fjk-task-mcp\server.mjs（主树），
+  而 P0 代码当时只在 codex worktree → 网关 spawn 的 server.mjs 没有 --create-task 分支，
+  进程进入 stdin 模式、15 秒超时 → 手机报 Command failed。
+  教训：改完 server.mjs 必须确认「插件配置指向的那份」已更新，不是仓库里有就等于生效。
+- Android UI bug（真机复现并修复）：任务卡原本是外层 Column 的固定兄弟节点，taskOutcomes 只增不减，
+  把 weight(1f) 的消息 LazyColumn 压到 0 高 → 页面卡死不能下滑。
+  修复：卡片改为 LazyColumn 的 items(...)；visibleOutcomes() 最多返回 1 条（活跃优先）；
+  轮询 LaunchedEffect 只以 state 为 key，先 delay 再刷新；仅 taskId/status/summary 变化时才发布状态。
+- 未验证：真机上「待批准期间第二个任务被 TASK_BUSY 拒绝」、过期待批任务自动消失（单元测试覆盖，真机未走）；
+  桌面端仍无批准 UI（P1-3）；中继 17:00 前后宕机一次，已由用户拉起。
 
 ROADMAP-A（2026-12-09 定稿，当前目标：一个人用手机遥控一个工人、一次一件事）:
 - 范围决策（用户已确认）：**不做多任务并发/跨任务依赖**；规划与拆解全部交给 Claude Code 原生能力，
