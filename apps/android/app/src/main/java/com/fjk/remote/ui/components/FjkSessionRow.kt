@@ -56,6 +56,8 @@ fun FjkSessionRow(
                 )
             }
             Spacer(Modifier.width(FjkTokens.Spacing.md))
+            FjkCopyButton(text = sessionKey, label = "复制会话")
+            Spacer(Modifier.width(FjkTokens.Spacing.xs))
             Text(
                 text = "›",
                 color = MaterialTheme.colorScheme.primary,

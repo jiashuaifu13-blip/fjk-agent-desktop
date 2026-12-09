@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import com.fjk.remote.net.RemoteSession
 import com.fjk.remote.theme.FjkTokens
 import com.fjk.remote.ui.components.FjkBrandHeader
+import com.fjk.remote.ui.components.FjkCopyButton
 import com.fjk.remote.ui.components.FjkEmptyState
 import com.fjk.remote.ui.components.FjkPressButton
 
@@ -75,15 +76,18 @@ fun TasksScreen(
                     ) {
                         Column(Modifier.padding(FjkTokens.Spacing.md), verticalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.xs)) {
                             Text(statusLabel(task.status), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                                Text((if (expanded) task.fullPrompt else task.prompt).ifBlank { "（无提示词）" }, maxLines = if (expanded) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+                            Text((if (expanded) task.fullPrompt else task.prompt).ifBlank { "（无提示词）" }, maxLines = if (expanded) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
                             Text("${duration(task.elapsedMs)} · $${"%.4f".format(task.cost)} · ${task.branch ?: "无分支"}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (expanded) {
                                 Text("工作目录：${task.workFolder}", style = MaterialTheme.typography.bodySmall)
+                                FjkCopyButton(text = task.fullPrompt, label = "复制提示词")
+                                FjkCopyButton(text = task.taskId, label = "复制任务 ID")
+                                FjkCopyButton(text = task.workFolder, label = "复制工作目录")
                                 Text("权限模式：${task.permissionMode}", style = MaterialTheme.typography.bodySmall)
-                                Text("taskId：${task.taskId}", style = MaterialTheme.typography.bodySmall)
                                 Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(FjkTokens.Radius.field)) {
                                     Text(task.tail.ifBlank { "（暂无日志）" }, modifier = Modifier.fillMaxWidth().heightIn(max = FjkTokens.Size.logPanelMaxHeight).verticalScroll(rememberScrollState()).padding(FjkTokens.Spacing.sm), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                                 }
+                                if (task.tail.isNotBlank()) FjkCopyButton(text = task.tail, label = "复制日志")
                                 FjkPressButton(onClick = { continuing = task; continuationPrompt = ""; allowEdits = false }) { Text("继续这个任务") }
                             }
                         }
