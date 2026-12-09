@@ -570,7 +570,7 @@ setTimeout(()=>{
   const registry=[];plugin.register({pluginConfig:config,registerTool:(factory,opts)=>registry.push({factory,opts})})
   const optionalTools=registry.filter(x=>x.opts.name!=='fjk_task_pending')
   // pending 必须是常驻（非 optional），否则 tools.invoke 调不到；其余三个保持 optional。
-  check('插件注册 4 个工具且 pending 常驻',registry.length===4 && optionalTools.length===3 && optionalTools.every(x=>x.opts.optional===true))
+  check('插件注册 5 个工具且 pending 常驻',registry.length===5 && optionalTools.length===4 && optionalTools.every(x=>x.opts.optional===true))
   const phoneApprove=registry.find(x=>x.opts.name==='fjk_task_approve').factory(direct)
   const phoneResponse=await phoneApprove.execute('test-rpc',plugArgs)
   check('宿主契约替身：tools.invoke 对应执行签名可批准',phoneResponse.details.approvalState==='approved',phoneResponse)
@@ -580,6 +580,22 @@ setTimeout(()=>{
   const denyTask=await prepared(b)
   const phoneDeny=await dispatch('fjk_task_deny',{taskId:denyTask.taskId,approvalId:denyTask.approvalId,digest:denyTask.requestDigest},direct,config)
   check('插件 deny 可调用',phoneDeny.approvalState==='denied')
+  const createConfig={...config}
+  const savedEnv={}
+  for(const [k,v] of Object.entries({...env,FJK_TASK_DEFAULT_WORKSPACE:WORK,FJK_TASK_WORKTREE_ROOT:WT_ROOT,CLAUDE_CONFIG_DIR:path.join(WORK,'claude-config')})) {savedEnv[k]=process.env[k];process.env[k]=v}
+  try {
+    const createArgs={prompt:'hard-create',requestId:'create-test-1',workFolder:WORK}
+    const beforeCreate=count()
+    const created=await dispatch('fjk_task_create',createArgs,direct,createConfig)
+    check('硬路由 create 准备任务且不 spawn',created.status==='awaiting_approval' && created.route==='hard' && count()===beforeCreate,created)
+    const again=await dispatch('fjk_task_create',createArgs,direct,createConfig)
+    check('同 requestId 重试返回同任务',again.taskId===created.taskId,again)
+    check('同 requestId 内容不同返回 REQUEST_CONFLICT',(await dispatch('fjk_task_create',{...createArgs,prompt:'different'},direct,createConfig)).code==='REQUEST_CONFLICT')
+    check('硬路由 create 透传 TASK_BUSY',(await dispatch('fjk_task_create',{...createArgs,requestId:'create-test-2'},direct,createConfig)).code==='TASK_BUSY')
+    check('Agent 不能调用 create',(await dispatch('fjk_task_create',createArgs,{...direct,runId:'agent'},createConfig)).code==='AUTH_CONTEXT_UNAVAILABLE')
+    check('MCP 禁止伪造 route',(await call(b,'task_start',{prompt:'fake',route:'hard'})).code==='INVALID_ARGUMENT')
+    await call(b,'task_cancel',{taskId:created.taskId})
+  } finally {for(const [k,v] of Object.entries(savedEnv)) {if(v===undefined)delete process.env[k];else process.env[k]=v}}
   await stop(b)
 }
 

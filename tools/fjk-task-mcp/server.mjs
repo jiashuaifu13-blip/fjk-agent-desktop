@@ -41,7 +41,7 @@ import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { StringDecoder } from 'node:string_decoder'
 import { EXTRA_FIELDS, LIVE, fault, validId, atomicJson, withLock, allTasks, digestTask,
-  readTask, consumeApproval, approvalRecord } from '../../extensions/fjk-approval/dist/task-store.mjs'
+  readTask, consumeApproval, approvalRecord, findByRequestId } from '../../extensions/fjk-approval/dist/task-store.mjs'
 
 const SERVER_NAME = 'fjk-task'
 const SERVER_VERSION = '0.3.0'
@@ -508,10 +508,11 @@ function createWorktree(taskId, repo) {
 }
 
 /** Prepare only. All calls, including plan, require a fresh phone approval. */
-function startTask(args) {
+function startTask(args, metadata={}) {
   const prompt = typeof args?.prompt === 'string' ? args.prompt.trim() : ''
   if (!prompt) throw fault('INVALID_ARGUMENT','prompt is required')
   if ('sessionId' in args || 'approved' in args || 'allowedTools' in args) throw fault('INVALID_ARGUMENT')
+  if (['route','requestId','requestHash','creatorDeviceId'].some(k=>k in args)) throw fault('INVALID_ARGUMENT')
   const prior = args.recoveryFromTaskId ? getTask(args.recoveryFromTaskId) : null
   if (prior && (LIVE.has(prior.status) || prior.status === 'awaiting_approval')) throw fault('TASK_BUSY')
   const workFolder = prior?.workFolder || args.workFolder?.trim() || DEFAULT_WORKSPACE
@@ -531,7 +532,7 @@ function startTask(args) {
   if (!process.env.FJK_APPROVAL_DEVICE_ID) throw fault('APPROVAL_DEVICE_UNCONFIGURED','Set FJK_APPROVAL_DEVICE_ID to the trusted phone device identity (not a credential).')
   assertIdle()
   const id = `task_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`
-  const task = hydrateTask({v:2,id,status:'awaiting_approval',prompt,permissionMode:mode,isolation,
+  const task = hydrateTask({v:2,id,...metadata,status:'awaiting_approval',prompt,permissionMode:mode,isolation,
     workFolder:resolved,worktree: prior?.worktree || (isolation === 'worktree' ? createWorktree(id,resolved) : null),
     startedAt:nowIso(),startedAtMs:Date.now(),createdAt:nowIso(),createdAtMs:Date.now(),
     timeoutSeconds:Math.min(Math.round(args.timeoutSeconds ?? DEFAULT_TIMEOUT),MAX_TIMEOUT),
@@ -549,6 +550,21 @@ function startTask(args) {
   return {...taskView(task),nextStep:'等待手机确认，然后调用 task_run(taskId)；批准不是聊天文字。'}
 }
 
+function createHardTask(payload) {
+  const {requestId,requestHash,creatorDeviceId,...args}=payload
+  validId(requestId)
+  if(creatorDeviceId!==process.env.FJK_APPROVAL_DEVICE_ID || !creatorDeviceId) throw fault('DEVICE_MISMATCH')
+  const expected=crypto.createHash('sha256').update(JSON.stringify({prompt:args.prompt,workFolder:args.workFolder??null,permissionMode:args.permissionMode||'plan'})).digest('hex')
+  if(requestHash!==expected) throw fault('INVALID_ARGUMENT')
+  return withLock(LOG_DIR,()=>{
+    const prior=findByRequestId(LOG_DIR,requestId,creatorDeviceId)
+    if(prior) {
+      if(prior.requestHash!==requestHash) throw fault('REQUEST_CONFLICT')
+      return taskView(hydrateTask(prior))
+    }
+    return startTask(args,{route:'hard',requestId,requestHash,creatorDeviceId})
+  })
+}
 function assertIdle(exceptId) {
   const live=allTasks(LOG_DIR).find(t=>t.id!==exceptId && (
     (t.route==='hard' && t.status==='awaiting_approval' && Date.parse(t.approvalExpiresAt)>Date.now()) ||
@@ -963,7 +979,11 @@ function handle(message) {
 
 const workerIndex=process.argv.indexOf('--worker-task')
 const runIndex=process.argv.indexOf('--run-task')
-if(workerIndex>=0) {
+const createIndex=process.argv.indexOf('--create-task')
+if(createIndex>=0) {
+  try {console.log(JSON.stringify(createHardTask(JSON.parse(fs.readFileSync(process.argv[createIndex+1],'utf8')))))}
+  catch(e) {console.log(JSON.stringify({code:e.code||'ERROR',error:e.message}));process.exitCode=1}
+} else if(workerIndex>=0) {
   try {
     const workerTaskId=process.argv[workerIndex+1]
     let raw=readTask(LOG_DIR,workerTaskId)

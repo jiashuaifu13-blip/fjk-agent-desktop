@@ -8,8 +8,11 @@
  */
 import { execFile } from 'node:child_process'
 import path from 'node:path'
+import fs from 'node:fs'
+import crypto from 'node:crypto'
 import { allTasks, approvalRecord, defaultLogDir, decideApproval, fault, validId } from './task-store.mjs'
-export const TOOL_NAMES=['fjk_task_approve','fjk_task_deny','fjk_task_run','fjk_task_pending']
+export const TOOL_NAMES=['fjk_task_approve','fjk_task_deny','fjk_task_run','fjk_task_pending','fjk_task_create']
+const createSchema={type:'object',properties:{prompt:{type:'string',minLength:1},requestId:{type:'string',minLength:1},workFolder:{type:'string'},permissionMode:{type:'string',enum:['plan','acceptEdits']}},required:['prompt','requestId'],additionalProperties:false}
 const string={type:'string',minLength:1}
 const approvalSchema={type:'object',properties:{taskId:string,approvalId:string,digest:{type:'string',pattern:'^[a-f0-9]{64}$'}},required:['taskId','approvalId','digest'],additionalProperties:false}
 const runSchema={type:'object',properties:{taskId:string},required:['taskId'],additionalProperties:false}
@@ -53,6 +56,21 @@ export async function dispatch(name,args,context,config={}) {
       if(Object.keys(args).length) throw fault('INVALID_ARGUMENT')
       const tasks=allTasks(logDir).filter(t=>t.status==='awaiting_approval').filter(t=>{try{const a=approvalRecord(logDir,t);return !a||!a.decision}catch(e){return true}})
       result={ok:true,count:tasks.length,tasks:tasks.map(t=>({taskId:t.id,approvalId:t.approvalId,digest:t.requestDigest,prompt:String(t.prompt||'').slice(0,400),workFolder:t.workFolder,permissionMode:t.permissionMode,budgetUsd:t.budgetUsd,maxTurns:t.maxTurns,expiresAt:t.approvalExpiresAt,mayModifyFiles:t.permissionMode==='acceptEdits'}))}
+    } else if(name==='fjk_task_create') {
+      if(Object.keys(args).some(k=>!['prompt','requestId','workFolder','permissionMode'].includes(k)) || typeof args.prompt!=='string' || !args.prompt.trim()) throw fault('INVALID_ARGUMENT')
+      validId(args.requestId)
+      if(args.permissionMode && !['plan','acceptEdits'].includes(args.permissionMode)) throw fault('INVALID_PERMISSION_MODE')
+      if(args.workFolder!==undefined && typeof args.workFolder!=='string') throw fault('INVALID_ARGUMENT')
+      if(!config.serverPath || !path.isAbsolute(config.serverPath)) throw fault('SERVER_PATH_UNCONFIGURED')
+      const requestHash=crypto.createHash('sha256').update(JSON.stringify({prompt:args.prompt,workFolder:args.workFolder??null,permissionMode:args.permissionMode||'plan'})).digest('hex')
+      fs.mkdirSync(logDir,{recursive:true})
+      const tmp=path.join(logDir,`create-${crypto.randomUUID()}.tmp`)
+      try {
+        fs.writeFileSync(tmp,JSON.stringify({...args,creatorDeviceId:device,requestHash}),{flag:'wx',mode:0o600})
+        result=await new Promise((resolve,reject)=>execFile(process.execPath,[config.serverPath,'--create-task',tmp],{
+          env:{...process.env,FJK_TASK_LOG_DIR:logDir,FJK_APPROVAL_DEVICE_ID:device},windowsHide:true,timeout:15000,maxBuffer:1024*1024
+        },(error,stdout)=>{try {const value=JSON.parse(stdout.trim());if(value.code&&value.error)resolve(value);else if(error)reject(error);else resolve(value)}catch{reject(error||fault('CREATE_RESPONSE_INVALID'))}}))
+      } finally {fs.unlinkSync(tmp)}
     } else if(name==='fjk_task_run') {
       validId(args?.taskId)
       if(Object.keys(args).some(k=>k!=='taskId')) throw fault('INVALID_ARGUMENT')
@@ -72,7 +90,7 @@ export async function dispatch(name,args,context,config={}) {
 export function createTools(context,config={}) {
   return TOOL_NAMES.map(name=>({
     name,label:name,description:name==='fjk_task_run'?'Run an already approved FJK task.':'Phone-only FJK approval decision. Never callable from an Agent turn.',
-    parameters:name==='fjk_task_run'?runSchema:name==='fjk_task_pending'?emptySchema:approvalSchema,
+    parameters:name==='fjk_task_create'?createSchema:name==='fjk_task_run'?runSchema:name==='fjk_task_pending'?emptySchema:approvalSchema,
     async execute(_id,args) {
       const result=await dispatch(name,args,context,config)
       return {content:[{type:'text',text:JSON.stringify(result)}],details:result,isError:!!result.error}

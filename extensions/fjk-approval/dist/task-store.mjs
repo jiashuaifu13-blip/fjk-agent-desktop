@@ -6,7 +6,10 @@ import crypto from 'node:crypto'
 export const EXTRA_FIELDS = ['prompt','parentTaskId','rootTaskId','resumeSessionId','observedSessionId','sessionId',
   'sessionState','configDir','approvalId','requestDigest','approvalExpiresAt','approvalState','approvedDeviceId',
   'approvalDeviceId','errorCode','createdAt','createdAtMs','executionStartedAt','executionStartedAtMs',
-  'workerPid','recoveryFromTaskId','stdoutSessionId','resultSessionId','resultSeen','requestVersion','runnerConfig','route']
+  'workerPid','recoveryFromTaskId','stdoutSessionId','resultSessionId','resultSeen','requestVersion','runnerConfig','route','requestId','requestHash','creatorDeviceId']
+export function findByRequestId(dir,requestId,creatorDeviceId) {
+  return allTasks(dir).find(t=>t.requestId===requestId && t.creatorDeviceId===creatorDeviceId)
+}
 export const LIVE = new Set(['starting','running'])
 export function fault(code, message = code) { return Object.assign(new Error(message), { code }) }
 export function defaultLogDir() { return process.env.FJK_TASK_LOG_DIR || path.join(process.env.APPDATA || path.join(os.homedir(),'AppData','Roaming'),'com.fjk.agent','tasks') }
