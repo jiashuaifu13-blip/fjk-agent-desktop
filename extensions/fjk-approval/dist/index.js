@@ -11,7 +11,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import crypto from 'node:crypto'
 import { allTasks, approvalRecord, defaultLogDir, decideApproval, fault, validId } from './task-store.mjs'
-export const TOOL_NAMES=['fjk_task_approve','fjk_task_deny','fjk_task_run','fjk_task_pending','fjk_task_create']
+export const TOOL_NAMES=['fjk_task_approve','fjk_task_deny','fjk_task_run','fjk_task_pending','fjk_task_create','fjk_task_cancel']
 const createSchema={type:'object',properties:{prompt:{type:'string',minLength:1},requestId:{type:'string',minLength:1},workFolder:{type:'string'},permissionMode:{type:'string',enum:['plan','acceptEdits']}},required:['prompt','requestId'],additionalProperties:false}
 const string={type:'string',minLength:1}
 const approvalSchema={type:'object',properties:{taskId:string,approvalId:string,digest:{type:'string',pattern:'^[a-f0-9]{64}$'}},required:['taskId','approvalId','digest'],additionalProperties:false}
@@ -64,7 +64,7 @@ export async function dispatch(name,args,context,config={}) {
         const cost=task.reportedCostUsd??((usage.inputTokens||0)*price.input+(usage.outputTokens||0)*price.output+(usage.cacheReadTokens||0)*price.cacheRead+(usage.cacheWriteTokens||0)*price.cacheWrite)/1e6
         return {taskId:task.id,status:task.status,summary:String(task.tail||task.reason||'').split('\n').filter(x=>x.trim()&&!x.startsWith('[tool]')&&!x.startsWith('[budget]')).join('\n').slice(-400),costUsd:cost,elapsedMs:Math.max(0,(task.endedAtMs||Date.now())-(task.executionStartedAtMs||task.startedAtMs)),branch:task.worktree?.branch||'',reason:task.reason||null}
       }
-      const tasks=allTasks(logDir).filter(t=>t.status==='awaiting_approval').filter(t=>{try{const a=approvalRecord(logDir,t);return !a||!a.decision}catch(e){return true}})
+      const tasks=allTasks(logDir).filter(t=>t.status==='awaiting_approval' && Date.parse(t.approvalExpiresAt)>Date.now()).filter(t=>{try{const a=approvalRecord(logDir,t);return !a||!a.decision}catch(e){return true}})
       result={ok:true,count:tasks.length,tasks:tasks.map(t=>({taskId:t.id,approvalId:t.approvalId,digest:t.requestDigest,prompt:String(t.prompt||'').slice(0,400),workFolder:t.workFolder,permissionMode:t.permissionMode,budgetUsd:t.budgetUsd,maxTurns:t.maxTurns,expiresAt:t.approvalExpiresAt,mayModifyFiles:t.permissionMode==='acceptEdits'}))}
     } else if(name==='fjk_task_create') {
       if(Object.keys(args).some(k=>!['prompt','requestId','workFolder','permissionMode'].includes(k)) || typeof args.prompt!=='string' || !args.prompt.trim()) throw fault('INVALID_ARGUMENT')
@@ -81,12 +81,12 @@ export async function dispatch(name,args,context,config={}) {
           env:{...process.env,FJK_TASK_LOG_DIR:logDir,FJK_APPROVAL_DEVICE_ID:device},windowsHide:true,timeout:15000,maxBuffer:1024*1024
         },(error,stdout)=>{try {const value=JSON.parse(stdout.trim());if(value.code&&value.error)resolve(value);else if(error)reject(error);else resolve(value)}catch{reject(error||fault('CREATE_RESPONSE_INVALID'))}}))
       } finally {fs.unlinkSync(tmp)}
-    } else if(name==='fjk_task_run') {
+    } else if(name==='fjk_task_run' || name==='fjk_task_cancel') {
       validId(args?.taskId)
       if(Object.keys(args).some(k=>k!=='taskId')) throw fault('INVALID_ARGUMENT')
       if(!config.serverPath || !path.isAbsolute(config.serverPath)) throw fault('SERVER_PATH_UNCONFIGURED')
       result=await new Promise((resolve,reject)=>{
-        execFile(process.execPath,[config.serverPath,'--run-task',args.taskId],{
+        execFile(process.execPath,[config.serverPath,name==='fjk_task_cancel'?'--cancel-task':'--run-task',args.taskId],{
           env:{...process.env,FJK_TASK_LOG_DIR:logDir,FJK_APPROVAL_DEVICE_ID:device},
           windowsHide:true,timeout:15000,maxBuffer:1024*1024
         },(error,stdout)=>{
@@ -100,7 +100,7 @@ export async function dispatch(name,args,context,config={}) {
 export function createTools(context,config={}) {
   return TOOL_NAMES.map(name=>({
     name,label:name,description:name==='fjk_task_run'?'Run an already approved FJK task.':'Phone-only FJK approval decision. Never callable from an Agent turn.',
-    parameters:name==='fjk_task_create'?createSchema:name==='fjk_task_run'?runSchema:name==='fjk_task_pending'?emptySchema:approvalSchema,
+    parameters:name==='fjk_task_create'?createSchema:['fjk_task_run','fjk_task_cancel'].includes(name)?runSchema:name==='fjk_task_pending'?emptySchema:approvalSchema,
     async execute(_id,args) {
       const result=await dispatch(name,args,context,config)
       return {content:[{type:'text',text:JSON.stringify(result)}],details:result,isError:!!result.error}

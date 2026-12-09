@@ -104,9 +104,10 @@ function startServer(extraEnv, autoApprove = true) {
 const payloadOf = (response) => JSON.parse(response.result.content[0].text)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 let failures = 0
+let passes = 0
 
 function check(name, condition, detail) {
-  if (condition) console.log(`  ✓ ${name}`)
+  if (condition) { passes += 1; console.log(`  ✓ ${name}`) }
   else {
     failures += 1
     console.log(`  ✗ ${name}${detail !== undefined ? ' → ' + JSON.stringify(detail) : ''}`)
@@ -396,6 +397,7 @@ async function main() {
 
   console.log('')
   console.log(failures === 0 ? 'ALL PASS' : `${failures} CHECK(S) FAILED`)
+  console.log(`PASS=${passes} FAIL=${failures}`)
   process.exit(failures === 0 ? 0 : 1)
 }
 
@@ -570,7 +572,7 @@ setTimeout(()=>{
   const registry=[];plugin.register({pluginConfig:config,registerTool:(factory,opts)=>registry.push({factory,opts})})
   const optionalTools=registry.filter(x=>x.opts.name!=='fjk_task_pending')
   // pending 必须是常驻（非 optional），否则 tools.invoke 调不到；其余三个保持 optional。
-  check('插件注册 5 个工具且 pending 常驻',registry.length===5 && optionalTools.length===4 && optionalTools.every(x=>x.opts.optional===true))
+  check('插件注册 6 个工具且 pending 常驻',registry.length===6 && optionalTools.length===5 && optionalTools.every(x=>x.opts.optional===true))
   const phoneApprove=registry.find(x=>x.opts.name==='fjk_task_approve').factory(direct)
   const phoneResponse=await phoneApprove.execute('test-rpc',plugArgs)
   check('宿主契约替身：tools.invoke 对应执行签名可批准',phoneResponse.details.approvalState==='approved',phoneResponse)
@@ -596,7 +598,18 @@ setTimeout(()=>{
     check('硬路由 create 透传 TASK_BUSY',(await dispatch('fjk_task_create',{...createArgs,requestId:'create-test-2'},direct,createConfig)).code==='TASK_BUSY')
     check('Agent 不能调用 create',(await dispatch('fjk_task_create',createArgs,{...direct,runId:'agent'},createConfig)).code==='AUTH_CONTEXT_UNAVAILABLE')
     check('MCP 禁止伪造 route',(await call(b,'task_start',{prompt:'fake',route:'hard'})).code==='INVALID_ARGUMENT')
+    const expiredHard=disk(created.taskId);expiredHard.approvalExpiresAt=new Date(Date.now()-1000).toISOString();write(expiredHard)
+    const pendingExpired=await dispatch('fjk_task_pending',{},direct,createConfig)
+    check('过期硬路由任务从 pending 消失',!pendingExpired.tasks.some(t=>t.taskId===created.taskId),pendingExpired)
+    const replacement=await dispatch('fjk_task_create',{...createArgs,requestId:'create-after-expiry'},direct,createConfig)
+    check('过期硬路由任务不阻塞新任务',replacement.status==='awaiting_approval',replacement)
+    const cancelledHard=await dispatch('fjk_task_cancel',{taskId:replacement.taskId},direct,createConfig)
+    check('插件取消待批准任务并确认未运行',cancelledHard.status==='cancelled' && cancelledHard.processExited===true,cancelledHard)
     await call(b,'task_cancel',{taskId:created.taskId})
+    const runningCancel=await prepared(b,'hold-init');approve(runningCancel)
+    await call(b,'task_run',{taskId:runningCancel.taskId})
+    const cancelledRunning=await dispatch('fjk_task_cancel',{taskId:runningCancel.taskId},direct,createConfig)
+    check('插件取消运行任务并确认进程退出',cancelledRunning.processExited===true && cancelledRunning.reason==='cancelled' && cancelledRunning.status==='failed',cancelledRunning)
   } finally {for(const [k,v] of Object.entries(savedEnv)) {if(v===undefined)delete process.env[k];else process.env[k]=v}}
   await stop(b)
 }

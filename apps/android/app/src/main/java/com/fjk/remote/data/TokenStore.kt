@@ -37,7 +37,8 @@ class TokenStore(context: Context) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val payload = cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-        prefs.edit().putString(name, Base64.encodeToString(payload, Base64.NO_WRAP)).apply()
+        val edit = prefs.edit().putString(name, Base64.encodeToString(payload, Base64.NO_WRAP))
+        if (name == "taskRequests") check(edit.commit()) { "任务请求保存失败" } else edit.apply()
     }
 
     private fun load(name: String): String? {

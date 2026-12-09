@@ -44,6 +44,10 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         }
     })
     val taskOutcomes = _taskOutcomes.asStateFlow()
+    suspend fun cancelTask(taskId: String) {
+        invokeTask("fjk_task_cancel", JSONObject().put("taskId", taskId))
+        refreshTaskOutcomes()
+    }
 
     suspend fun refreshTaskOutcomes() = withContext(Dispatchers.Main.immediate) {
         for ((id, task) in _taskOutcomes.value.toMap()) {
@@ -87,7 +91,7 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
 
     private fun taskPrompt(text: String): String? {
         val normalized = text.replace('\u3000', ' ').trim()
-        val match = Regex("^(?:/task\\s+|派活[：:]\\s*|让\\s+Claude(?:\\s+Code)?\\s+)(.+)$", RegexOption.IGNORE_CASE).matchEntire(normalized)
+        val match = Regex("^(?:/task\\s+|派活[：:]\\s*|让\\s+Claude(?:\\s+Code)?\\s+)(.+)$", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).matchEntire(normalized)
         return match?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
     }
     private val _approvals = MutableStateFlow<List<Approval>>(emptyList())

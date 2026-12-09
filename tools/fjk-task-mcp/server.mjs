@@ -452,7 +452,14 @@ function killTree(task, reason) {
   if (!child || child.killed || task.status !== 'running') return
   try {
     if (process.platform === 'win32') {
-      execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], () => {})
+      execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], {windowsHide:true}, (error) => {
+        task.killError=error ? `taskkill exit ${error.code}` : null
+        if(error && pidAlive(child.pid)) {
+          task.errorCode='CANCEL_FAILED'
+          pushTail(task,`\n[control] ${task.killError}\n`)
+          persistTask(task)
+        }
+      })
     } else {
       try {
         process.kill(-child.pid, 'SIGKILL')
@@ -769,6 +776,18 @@ function cancelTask(args) {
   return taskView(task)
 }
 
+async function cancelAndVerify(args) {
+  withLock(LOG_DIR,()=>cancelTask(args))
+  const deadline=Date.now()+10000
+  while(Date.now()<deadline) {
+    const task=getTask(args.taskId)
+    if(!LIVE.has(task.status) && !pidAlive(task.pid)) return {...taskView(task),processExited:true}
+    if(task.errorCode==='CANCEL_FAILED') throw fault('CANCEL_FAILED')
+    await new Promise(r=>setTimeout(r,100))
+  }
+  throw fault('CANCEL_NOT_CONFIRMED','Task process exit could not be confirmed; retry status.')
+}
+
 function cleanupTask(args) {
   const taskId = typeof args?.taskId === 'string' ? args.taskId : ''
   if (!taskId) throw new Error('taskId is required')
@@ -980,7 +999,11 @@ function handle(message) {
 const workerIndex=process.argv.indexOf('--worker-task')
 const runIndex=process.argv.indexOf('--run-task')
 const createIndex=process.argv.indexOf('--create-task')
-if(createIndex>=0) {
+const cancelIndex=process.argv.indexOf('--cancel-task')
+if(cancelIndex>=0) {
+  try {console.log(JSON.stringify(await cancelAndVerify({taskId:process.argv[cancelIndex+1]})))}
+  catch(e) {console.log(JSON.stringify({code:e.code||'ERROR',error:e.message}));process.exitCode=1}
+} else if(createIndex>=0) {
   try {console.log(JSON.stringify(createHardTask(JSON.parse(fs.readFileSync(process.argv[createIndex+1],'utf8')))))}
   catch(e) {console.log(JSON.stringify({code:e.code||'ERROR',error:e.message}));process.exitCode=1}
 } else if(workerIndex>=0) {

@@ -54,6 +54,7 @@ fun ChatScreen(
     pendingTasks: List<RemoteSession.PendingTask> = emptyList(),
     taskOutcomes: List<RemoteSession.TaskOutcome> = emptyList(),
     onRetryTask: (String) -> Unit = {},
+    onCancelTask: (String) -> Unit = {},
     onDecidePending: (RemoteSession.PendingTask, Boolean) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onSend: (String) -> Unit,
@@ -195,6 +196,7 @@ fun ChatScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(FjkTokens.Spacing.sm)) {
                         FjkPressButton(onClick = { onDecidePending(task, false) }) { Text("拒绝") }
                         FjkPressButton(onClick = { onDecidePending(task, true) }) { Text("允许") }
+                        FjkPressButton(onClick = { onCancelTask(task.taskId) }) { Text("取消") }
                     }
                 }
             }
@@ -213,6 +215,9 @@ fun ChatScreen(
                     })
                     Text(task.prompt)
                     if (task.summary.isNotBlank()) Text(task.summary)
+                    if (task.taskId.isNotBlank() && task.status in setOf("awaiting_approval", "starting", "running", "unknown")) {
+                        FjkPressButton(onClick = { onCancelTask(task.taskId) }) { Text("取消") }
+                    }
                     if (task.status in setOf("completed", "failed")) Text("花费 $${task.cost} · ${task.elapsedMs / 1000} 秒 · ${task.branch}")
                     if (task.status in setOf("create_failed", "unknown") && task.taskId.isBlank()) {
                         FjkPressButton(onClick = { onRetryTask(task.requestId) }) { Text("重试") }

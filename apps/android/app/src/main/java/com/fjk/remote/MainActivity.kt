@@ -81,8 +81,13 @@ private fun RemoteApp(tokens: TokenStore) {
     LaunchedEffect(state) {
         while (state == RemoteSession.State.READY) {
             pendingTasks = try { remote.pendingTasks() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
-            remote.refreshTaskOutcomes()
             kotlinx.coroutines.delay(4000)
+        }
+    }
+    LaunchedEffect(state, taskOutcomes.keys) {
+        while (state == RemoteSession.State.READY) {
+            remote.refreshTaskOutcomes()
+            kotlinx.coroutines.delay(3000)
         }
     }
     LaunchedEffect(state) {
@@ -147,6 +152,7 @@ private fun RemoteApp(tokens: TokenStore) {
                         pendingTasks = pendingTasks,
                         taskOutcomes = taskOutcomes.values.filter { it.sessionKey == currentKey },
                         onRetryTask = { id -> guarded { remote.retryTask(id) } },
+                        onCancelTask = { id -> guarded { remote.cancelTask(id) } },
                         onDecidePending = { task, allow ->
                             guarded {
                                 val ok = remote.decidePendingTask(task, allow)
