@@ -213,6 +213,7 @@ fun ChatScreen(
                     })
                     Text(task.prompt)
                     if (task.summary.isNotBlank()) Text(task.summary)
+                    if (task.status in setOf("completed", "failed")) Text("花费 $${task.cost} · ${task.elapsedMs / 1000} 秒 · ${task.branch}")
                     if (task.status in setOf("create_failed", "unknown") && task.taskId.isBlank()) {
                         FjkPressButton(onClick = { onRetryTask(task.requestId) }) { Text("重试") }
                     }

@@ -16,7 +16,7 @@ const createSchema={type:'object',properties:{prompt:{type:'string',minLength:1}
 const string={type:'string',minLength:1}
 const approvalSchema={type:'object',properties:{taskId:string,approvalId:string,digest:{type:'string',pattern:'^[a-f0-9]{64}$'}},required:['taskId','approvalId','digest'],additionalProperties:false}
 const runSchema={type:'object',properties:{taskId:string},required:['taskId'],additionalProperties:false}
-const emptySchema={type:'object',properties:{},additionalProperties:false}
+const emptySchema={type:'object',properties:{taskId:string},additionalProperties:false}
 export const configSchema={type:'object',additionalProperties:false,properties:{
   logDir:{type:'string'},serverPath:{type:'string'},deviceId:{type:'string'},
   deviceContextPath:{type:'string'},sourceContextPath:{type:'string'},
@@ -53,7 +53,17 @@ export async function dispatch(name,args,context,config={}) {
       if(Object.keys(args).some(k=>!['taskId','approvalId','digest'].includes(k))) throw fault('INVALID_ARGUMENT')
       result=decideApproval(logDir,args,device,name==='fjk_task_approve'?'approved':'denied')
     } else if(name==='fjk_task_pending') {
-      if(Object.keys(args).length) throw fault('INVALID_ARGUMENT')
+      if(Object.keys(args).some(k=>k!=='taskId')) throw fault('INVALID_ARGUMENT')
+      if(args.taskId) {
+        validId(args.taskId)
+        const task=allTasks(logDir).find(t=>t.id===args.taskId)
+        if(!task) throw fault('TASK_UNKNOWN')
+        if(task.approvalDeviceId!==device) throw fault('DEVICE_MISMATCH')
+        const usage=task.usage||{}
+        const price=task.runnerConfig?.price||{input:0.15,output:0.60,cacheRead:0.03,cacheWrite:0.15}
+        const cost=task.reportedCostUsd??((usage.inputTokens||0)*price.input+(usage.outputTokens||0)*price.output+(usage.cacheReadTokens||0)*price.cacheRead+(usage.cacheWriteTokens||0)*price.cacheWrite)/1e6
+        return {taskId:task.id,status:task.status,summary:String(task.tail||task.reason||'').split('\n').filter(x=>x.trim()&&!x.startsWith('[tool]')&&!x.startsWith('[budget]')).join('\n').slice(-400),costUsd:cost,elapsedMs:Math.max(0,(task.endedAtMs||Date.now())-(task.executionStartedAtMs||task.startedAtMs)),branch:task.worktree?.branch||'',reason:task.reason||null}
+      }
       const tasks=allTasks(logDir).filter(t=>t.status==='awaiting_approval').filter(t=>{try{const a=approvalRecord(logDir,t);return !a||!a.decision}catch(e){return true}})
       result={ok:true,count:tasks.length,tasks:tasks.map(t=>({taskId:t.id,approvalId:t.approvalId,digest:t.requestDigest,prompt:String(t.prompt||'').slice(0,400),workFolder:t.workFolder,permissionMode:t.permissionMode,budgetUsd:t.budgetUsd,maxTurns:t.maxTurns,expiresAt:t.approvalExpiresAt,mayModifyFiles:t.permissionMode==='acceptEdits'}))}
     } else if(name==='fjk_task_create') {

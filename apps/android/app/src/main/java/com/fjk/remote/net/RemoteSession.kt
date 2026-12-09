@@ -45,6 +45,19 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
     })
     val taskOutcomes = _taskOutcomes.asStateFlow()
 
+    suspend fun refreshTaskOutcomes() = withContext(Dispatchers.Main.immediate) {
+        for ((id, task) in _taskOutcomes.value.toMap()) {
+            if (task.taskId.isBlank() || task.status in setOf("completed", "failed", "cancelled", "denied")) continue
+            try {
+                val result = invokeTask("fjk_task_pending", JSONObject().put("taskId", task.taskId))
+                _taskOutcomes.value = _taskOutcomes.value + (id to task.copy(status = result.getString("status"),
+                    summary = result.optString("summary"), cost = result.optDouble("costUsd", 0.0),
+                    elapsedMs = result.optLong("elapsedMs"), branch = result.optString("branch")))
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { _error.value = e.message }
+        }
+    }
+
     private suspend fun invokeTask(name: String, args: JSONObject): JSONObject {
         val response = protocol.request("tools.invoke", JSONObject().put("name", name).put("args", args))
         val output = response.optJSONObject("output") ?: error("任务响应缺失")
@@ -508,7 +521,9 @@ class RemoteSession(private val scope: CoroutineScope, private val tokens: Token
         val res = protocol.request("tools.invoke", params)
         val out = res.optJSONObject("output") ?: return@withContext false
         val details = out.optJSONObject("details") ?: org.json.JSONObject(out.optString("content"))
-        details.optString("approvalState") == if (allow) "approved" else "denied"
+        val accepted = details.optString("approvalState") == if (allow) "approved" else "denied"
+        if (accepted && allow) invokeTask("fjk_task_run", JSONObject().put("taskId", task.taskId))
+        accepted
     }
     suspend fun resolveApproval(id: String, allow: Boolean) = withContext(Dispatchers.Main.immediate) {
         try {

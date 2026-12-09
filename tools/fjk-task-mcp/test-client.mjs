@@ -580,6 +580,8 @@ setTimeout(()=>{
   const denyTask=await prepared(b)
   const phoneDeny=await dispatch('fjk_task_deny',{taskId:denyTask.taskId,approvalId:denyTask.approvalId,digest:denyTask.requestDigest},direct,config)
   check('插件 deny 可调用',phoneDeny.approvalState==='denied')
+  const outcome=await dispatch('fjk_task_pending',{taskId:plugTask.taskId},direct,config)
+  check('插件可查终态结果、花费、耗时和分支',outcome.status==='completed' && outcome.summary.length<=400 && typeof outcome.costUsd==='number' && outcome.elapsedMs>=0 && typeof outcome.branch==='string',outcome)
   const createConfig={...config}
   const savedEnv={}
   for(const [k,v] of Object.entries({...env,FJK_TASK_DEFAULT_WORKSPACE:WORK,FJK_TASK_WORKTREE_ROOT:WT_ROOT,CLAUDE_CONFIG_DIR:path.join(WORK,'claude-config')})) {savedEnv[k]=process.env[k];process.env[k]=v}

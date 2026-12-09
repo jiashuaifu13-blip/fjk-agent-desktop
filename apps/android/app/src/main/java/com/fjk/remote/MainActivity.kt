@@ -81,6 +81,7 @@ private fun RemoteApp(tokens: TokenStore) {
     LaunchedEffect(state) {
         while (state == RemoteSession.State.READY) {
             pendingTasks = try { remote.pendingTasks() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
+            remote.refreshTaskOutcomes()
             kotlinx.coroutines.delay(4000)
         }
     }
