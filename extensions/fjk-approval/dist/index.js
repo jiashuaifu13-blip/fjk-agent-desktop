@@ -11,7 +11,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import crypto from 'node:crypto'
 import { allTasks, approvalRecord, defaultLogDir, decideApproval, fault, validId } from './task-store.mjs'
-export const TOOL_NAMES=['fjk_task_approve','fjk_task_deny','fjk_task_run','fjk_task_pending','fjk_task_create','fjk_task_cancel','fjk_task_list','fjk_task_continue']
+export const TOOL_NAMES=['fjk_task_approve','fjk_task_deny','fjk_task_run','fjk_task_pending','fjk_task_create','fjk_task_cancel','fjk_task_list','fjk_task_continue','fjk_task_cleanup']
 const createSchema={type:'object',properties:{prompt:{type:'string',minLength:1},requestId:{type:'string',minLength:1},workFolder:{type:'string'},permissionMode:{type:'string',enum:['plan','acceptEdits']}},required:['prompt','requestId'],additionalProperties:false}
 const string={type:'string',minLength:1}
 const approvalSchema={type:'object',properties:{taskId:string,approvalId:string,digest:{type:'string',pattern:'^[a-f0-9]{64}$'}},required:['taskId','approvalId','digest'],additionalProperties:false}
@@ -65,6 +65,13 @@ export async function dispatch(name,args,context,config={}) {
         },(error,stdout)=>{try {const value=JSON.parse(stdout.trim());if(value.code&&value.error)resolve(value);else if(error)reject(error);else resolve(value)}catch{reject(error||fault('CONTINUE_RESPONSE_INVALID'))}}))
         if(!result.code&&result.status!=='awaiting_approval') throw fault('CONTINUE_NOT_PENDING')
       } finally {fs.unlinkSync(promptFile)}
+} else if(name==='fjk_task_cleanup') {
+      if(Object.keys(args).some(k=>!['taskId','endSession'].includes(k))) throw fault('INVALID_ARGUMENT')
+      validId(args.taskId)
+      if(!config.serverPath||!path.isAbsolute(config.serverPath)) throw fault('SERVER_PATH_UNCONFIGURED')
+      result=await new Promise((resolve,reject)=>execFile(process.execPath,[config.serverPath,'--cleanup-task',args.taskId,...(args.endSession===false?[]:['--end-session'])],{
+        env:{...process.env,FJK_TASK_LOG_DIR:logDir,FJK_APPROVAL_DEVICE_ID:device},windowsHide:true,timeout:30000,maxBuffer:1024*1024
+      },(error,stdout)=>{try{const value=JSON.parse(stdout.trim());if(value.code&&value.error)resolve(value);else if(error)reject(error);else resolve(value)}catch{reject(error||fault('CLEANUP_RESPONSE_INVALID'))}}))
     } else if(name==='fjk_task_list') {
       if(Object.keys(args).some(k=>k!=='limit')) throw fault('INVALID_ARGUMENT')
       const limit=args.limit===undefined?20:args.limit
@@ -80,7 +87,7 @@ export async function dispatch(name,args,context,config={}) {
         const endedMs=endedAt?(Date.parse(endedAt)||task.endedAtMs||createdMs):Date.now()
         let tail=String(task.tail||'')
         if(!tail&&task.logFile) {try {const fd=fs.openSync(task.logFile,'r');try {const size=fs.fstatSync(fd).size;const buffer=Buffer.alloc(Math.min(size,4096));fs.readSync(fd,buffer,0,buffer.length,Math.max(0,size-buffer.length));tail=buffer.toString('utf8')}finally{fs.closeSync(fd)}}catch{}}
-        return {taskId:task.id,status:task.status,prompt:String(task.prompt||'').slice(0,120),fullPrompt:String(task.prompt||''),createdAt,endedAt,elapsedMs:Math.max(0,endedMs-createdMs),cost:Number(cost)||0,branch:task.worktree?.branch||null,workFolder:task.workFolder,permissionMode:task.permissionMode,tail:tail.slice(-400)}
+        return {taskId:task.id,status:task.status,prompt:String(task.prompt||'').slice(0,120),fullPrompt:String(task.prompt||''),createdAt,endedAt,elapsedMs:Math.max(0,endedMs-createdMs),cost:Number(cost)||0,approvedBy:task.approvedDeviceId||null,changes:task.worktree?{branch:task.worktree.branch||null,worktree:task.worktree.path||null}:null,branch:task.worktree?.branch||null,workFolder:task.workFolder,permissionMode:task.permissionMode,tail:tail.slice(-400)}
       })
       result={ok:true,count:tasks.length,tasks}
     } else if(name==='fjk_task_approve' || name==='fjk_task_deny') {

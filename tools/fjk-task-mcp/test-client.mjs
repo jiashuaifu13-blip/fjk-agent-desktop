@@ -128,6 +128,19 @@ async function main() {
   const names = (tools.result?.tools ?? []).map((t) => t.name)
   check('8 个工具（保留原 6 个，新增 run/continue）', names.length === 8 && names.includes('task_wait') && names.includes('task_cleanup'), names)
 
+  const zombieId='p2-zombie-test'
+  const zombie={v:2,id:zombieId,status:'running',pid:2147483647,workerPid:2147483647,startedAt:new Date().toISOString(),startedAtMs:Date.now()-60000,
+    workFolder:WORK,worktree:null,isolation:'none',permissionMode:'plan',usage:{inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0},tail:'',bytesOut:0,bytesErr:0,logFile:path.join(LOGS,zombieId+'.log')}
+  fs.writeFileSync(path.join(LOGS,zombieId+'.json'),JSON.stringify(zombie))
+  const zombieList=payloadOf(await request('tools/call',{name:'task_list',arguments:{}}))
+  check('P2 僵尸 running 读取后收敛为 failed/INTERRUPTED',zombieList.tasks.some(t=>t.taskId===zombieId&&t.status==='failed'&&t.errorCode==='INTERRUPTED'))
+  const afterZombie=payloadOf(await request('tools/call',{name:'task_start',arguments:{prompt:'after-zombie',workFolder:WORK,isolation:'none',timeoutSeconds:30}}))
+  check('P2 僵尸状态不阻塞新任务',afterZombie.status==='running'&&!!afterZombie.taskId,afterZombie)
+  if(afterZombie.taskId) {
+    await sleep(1800)
+    await request('tools/call',{name:'task_status',arguments:{taskId:afterZombie.taskId,waitSeconds:0}})
+  }
+
   console.log('== 2. isolation=none：start 立即返回 ==')
   const t0 = Date.now()
   const started = payloadOf(
@@ -185,6 +198,9 @@ async function main() {
   check('已删除 worktree', cleaned.removed === true && !fs.existsSync(wt.worktree.path), cleaned)
   const branchesAfter = execFileSync('git', ['-C', REPO, 'branch', '--list'], { encoding: 'utf8' })
   check('无提交 → 分支被删', !branchesAfter.includes(wt.worktree.branch), branchesAfter.trim())
+  const cleanupAgain=payloadOf(await request('tools/call',{name:'task_cleanup',arguments:{taskId:wt.taskId}}))
+  check('P2 worktree 清理重复执行幂等',cleanupAgain.removed===true&&cleanupAgain.reason===null,cleanupAgain)
+  check('P2 worktree 消失后分支已不存在仍成功',!execFileSync('git',['-C',REPO,'branch','--list',wt.worktree.branch],{encoding:'utf8'}).trim())
 
   const wt2 = payloadOf(
     await request('tools/call', {
@@ -395,6 +411,29 @@ async function main() {
 
   await sprintTests()
 
+  console.log('== P2 保留策略与审计 ==')
+  const retentionDir=path.join(ROOT,'.tmp','p2-retention-logs')
+  fs.rmSync(retentionDir,{recursive:true,force:true});fs.mkdirSync(retentionDir,{recursive:true})
+  const old=Date.now()-40*86400000
+  const seed=(id,status,when)=>fs.writeFileSync(path.join(retentionDir,id+'.json'),JSON.stringify({v:2,id,status,pid:status==='running'?process.pid:null,workerPid:status==='running'?process.pid:null,heartbeatAt:new Date().toISOString(),approvalId:status==='awaiting_approval'?'approval_'+id:null,approvalExpiresAt:new Date(Date.now()+300000).toISOString(),startedAt:new Date(when).toISOString(),startedAtMs:when,endedAt:status==='running'||status==='awaiting_approval'?null:new Date(when).toISOString(),endedAtMs:status==='running'||status==='awaiting_approval'?0:when,workFolder:WORK,worktree:null,isolation:'none',permissionMode:'plan',usage:{inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0},tail:'',bytesOut:0,bytesErr:0,logFile:path.join(retentionDir,id+'.log')}))
+  seed('p2-old-done','completed',old);seed('p2-new-done','failed',Date.now());seed('p2-running','running',Date.now());seed('p2-pending','awaiting_approval',Date.now())
+  const retention=startServer({FJK_TASK_LOG_DIR:retentionDir,FJK_TASK_RETENTION_DAYS:'30',FJK_TASK_RETENTION_MAX:'1'})
+  const retained=payloadOf(await retention.request('tools/call',{name:'task_list',arguments:{}}))
+  check('P2 保留策略清除超过天数的终态',!fs.existsSync(path.join(retentionDir,'p2-old-done.json')),retained)
+  check('P2 保留策略按数量保留最新终态',fs.existsSync(path.join(retentionDir,'p2-new-done.json')))
+  check('P2 保留策略不触碰 running/awaiting_approval',fs.existsSync(path.join(retentionDir,'p2-running.json'))&&fs.existsSync(path.join(retentionDir,'p2-pending.json')))
+  check('P2 清理状态文件后 task_list 保留历史且含审计字段',(retained.tasks||[]).length===3&&Object.hasOwn(retained.tasks.find(t=>t.taskId==='p2-new-done')||{},'approvedBy')&&Object.hasOwn(retained.tasks.find(t=>t.taskId==='p2-new-done')||{},'changes'),retained)
+  check('P2 task_list 审计记录成本字段',Object.hasOwn(retained.tasks.find(t=>t.taskId==='p2-new-done')||{},'usd'))
+  check('P2 task_list 保留批准人字段',retained.tasks.find(t=>t.taskId==='p2-new-done')?.approvedBy===null)
+  retention.child.kill();await sleep(150)
+  const patchFixture=path.join(ROOT,'.tmp','claude-code-mcp-server.js')
+  const patchScript=path.join(ROOT,'tools','patch-claude-code-mcp.mjs')
+  fs.writeFileSync(patchFixture,"const claudeProcessArgs = ['--dangerously-skip-permissions', '-p', prompt];\n")
+  execFileSync(process.execPath,[patchScript,'--server',patchFixture],{encoding:'utf8'})
+  check('P2 补丁重装命令可对指定安装文件重打',fs.readFileSync(patchFixture,'utf8').includes("'--permission-mode', permissionMode"))
+  execFileSync(process.execPath,[patchScript,'--check','--server',patchFixture],{encoding:'utf8'})
+  check('P2 补丁重打入口可检查已应用状态',true)
+
   console.log('')
   console.log(failures === 0 ? 'ALL PASS' : `${failures} CHECK(S) FAILED`)
   console.log(`PASS=${passes} FAIL=${failures}`)
@@ -570,11 +609,11 @@ setTimeout(()=>{
   check('插件他设备拒绝',(await dispatch('fjk_task_approve',plugArgs,{...direct,approvalReviewerDeviceIds:['other']},config)).code==='DEVICE_MISMATCH')
   check('参数无法冒充设备',(await dispatch('fjk_task_approve',{...plugArgs,deviceId:'self-test-phone'},direct,config)).code==='INVALID_ARGUMENT')
   const registry=[];plugin.register({pluginConfig:config,registerTool:(factory,opts)=>registry.push({factory,opts})})
-  const originalTools=registry.filter(x=>!['fjk_task_list','fjk_task_continue'].includes(x.opts.name))
+  const originalTools=registry.filter(x=>!['fjk_task_list','fjk_task_continue','fjk_task_cleanup'].includes(x.opts.name))
   const optionalTools=originalTools.filter(x=>x.opts.name!=='fjk_task_pending')
-  // pending 必须是常驻（非 optional），否则 tools.invoke 调不到；其余三个保持 optional。
+  // pending 必须是常驻（非 optional），否则 tools.invoke 调不到；其余保持 optional。
   check('原有 6 个插件工具保持注册且 pending 常驻',originalTools.length===6 && optionalTools.length===5 && optionalTools.every(x=>x.opts.optional===true))
-  check('P1 续跑与任务列表工具已注册',registry.length===8&&registry.some(x=>x.opts.name==='fjk_task_continue')&&registry.some(x=>x.opts.name==='fjk_task_list'))
+  check('P1 续跑与任务列表工具已注册',registry.length===9&&registry.some(x=>x.opts.name==='fjk_task_continue')&&registry.some(x=>x.opts.name==='fjk_task_list')&&registry.some(x=>x.opts.name==='fjk_task_cleanup'))
   const phoneApprove=registry.find(x=>x.opts.name==='fjk_task_approve').factory(direct)
   const phoneResponse=await phoneApprove.execute('test-rpc',plugArgs)
   check('宿主契约替身：tools.invoke 对应执行签名可批准',phoneResponse.details.approvalState==='approved',phoneResponse)
@@ -594,6 +633,8 @@ setTimeout(()=>{
   check('P1 任务列表不泄漏内部字段',listed.tasks.every(t=>!('runnerConfig' in t)&&!('configDir' in t)&&!('approvalDeviceId' in t)))
   const fullList=await dispatch('fjk_task_list',{limit:50},direct,config)
   check('P1 终态任务保留在历史列表',fullList.tasks.some(t=>t.taskId===plugTask.taskId&&t.status==='completed'))
+  const audited=fullList.tasks.find(t=>t.taskId===plugTask.taskId)
+  check('P2 插件 task_list 可导出批准人/费用/改动',Object.hasOwn(audited||{},'approvedBy')&&Object.hasOwn(audited||{},'cost')&&Object.hasOwn(audited||{},'changes'))
   check('P1 任务列表提示词和日志尾按规格截断',listed.tasks[0].prompt.length===120&&listed.tasks[0].tail.length<=400)
   check('P1 任务详情保留完整提示词',listed.tasks[0].fullPrompt.length===140)
   const createConfig={...config}
@@ -632,7 +673,8 @@ setTimeout(()=>{
     const runningCancel=await prepared(b,'hold-init');approve(runningCancel)
     await call(b,'task_run',{taskId:runningCancel.taskId})
     const cancelledRunning=await dispatch('fjk_task_cancel',{taskId:runningCancel.taskId},direct,createConfig)
-    check('插件取消运行任务并确认进程退出',cancelledRunning.processExited===true && cancelledRunning.reason==='cancelled' && cancelledRunning.status==='failed',cancelledRunning)
+    // 修正断言：取消是用户主动终止，status 落 cancelled（旧断言检查 'failed' 是当时的误报行为）
+  check('插件取消运行任务并确认进程退出',cancelledRunning.processExited===true && cancelledRunning.reason==='cancelled' && cancelledRunning.status==='cancelled',cancelledRunning)
   } finally {for(const [k,v] of Object.entries(savedEnv)) {if(v===undefined)delete process.env[k];else process.env[k]=v}}
   await stop(b)
 }

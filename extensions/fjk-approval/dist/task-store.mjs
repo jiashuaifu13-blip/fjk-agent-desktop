@@ -11,6 +11,30 @@ export function findByRequestId(dir,requestId,creatorDeviceId) {
   return allTasks(dir).find(t=>t.requestId===requestId && t.creatorDeviceId===creatorDeviceId)
 }
 export const LIVE = new Set(['starting','running'])
+/** 进程是否还在（pid 探测，跨平台；Windows 上对活进程返回 true）。 */
+export function pidAlive(pid) {
+  if (!pid) return false
+  try { process.kill(pid, 0); return true } catch { return false }
+}
+/** pid 活着但心跳超过这么久，才认为进程僵死；避免把真在跑的任务误判成中断。 */
+const HEARTBEAT_STALE_MS = Math.max(60000, Number(process.env.FJK_TASK_HEARTBEAT_STALE_MS || String(5 * 60 * 1000)))
+/**
+ * 收敛「僵尸 running」：进程已死、或心跳严重超时。
+ * 只在内存里修正，不写磁盘——写盘由 server.mjs 的 hydrateTask 负责，
+ * 这样插件在网关切库里读状态时也能看到正确的 failed，而不是永远显示运行中。
+ */
+export function reconcileRunning(t) {
+  if (!t || t.status !== 'running') return t
+  const pidGone = !pidAlive(t.pid) && !pidAlive(t.workerPid)
+  const hb = Date.parse(t.heartbeatAt || t.startedAt || t.executionStartedAt || '')
+  const heartbeatStale = Number.isFinite(hb) && Date.now() - hb > HEARTBEAT_STALE_MS
+  if (!pidGone && !heartbeatStale) return t
+  t.status = 'failed'
+  t.errorCode = 'INTERRUPTED'
+  t.reason = 'interrupted'
+  if (!t.endedAt) { t.endedAt = new Date().toISOString(); t.endedAtMs = Date.now() }
+  return t
+}
 export function fault(code, message = code) { return Object.assign(new Error(message), { code }) }
 export function defaultLogDir() { return process.env.FJK_TASK_LOG_DIR || path.join(process.env.APPDATA || path.join(os.homedir(),'AppData','Roaming'),'com.fjk.agent','tasks') }
 export function validId(id) { if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/.test(id)) throw fault('INVALID_ID'); return id }
@@ -40,6 +64,7 @@ export function allTasks(dir) {
       if(t.status==='awaiting_approval' && t.approvalId) {
         try { const approval=approvalRecord(dir,t);if(approval.decision==='denied')t.status='denied' } catch(e) { if(e.code!=='APPROVAL_REQUIRED')throw e }
       }
+      reconcileRunning(t)
       result.push(t)
     } }
     catch { throw fault('STATE_CORRUPT',`Unreadable task state: ${name}`) }

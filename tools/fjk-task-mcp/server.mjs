@@ -54,6 +54,9 @@ const DEFAULT_TIMEOUT = Number(process.env.FJK_TASK_TIMEOUT_SECONDS || '900')
 const MAX_TIMEOUT = Number(process.env.FJK_TASK_MAX_TIMEOUT_SECONDS || '3600')
 const DEFAULT_BUDGET = Number(process.env.FJK_TASK_BUDGET_USD || '0.20')
 const DEFAULT_MAX_TURNS = Number(process.env.FJK_TASK_MAX_TURNS || '44')
+const RETENTION_DAYS = Math.max(0, Number(process.env.FJK_TASK_RETENTION_DAYS || '30'))
+const RETENTION_MAX = Math.max(1, Number(process.env.FJK_TASK_RETENTION_MAX || '200'))
+const HEARTBEAT_STALE_MS = Math.max(60000, Number(process.env.FJK_TASK_HEARTBEAT_STALE_MS || String(5 * 60 * 1000)))
 const DEFAULT_ISOLATION = (process.env.FJK_TASK_ISOLATION || 'worktree').toLowerCase()
 const DEFAULT_WORKSPACE = process.env.FJK_TASK_DEFAULT_WORKSPACE || 'D:\\pet-desp'
 const DEFAULT_MODE = 'plan' // Every invocation defaults to plan, regardless of historical permissions.
@@ -113,6 +116,7 @@ function serializeTask(task) {
     startedAtMs: task.startedAtMs,
     endedAt: task.endedAt ?? null,
     endedAtMs: task.endedAtMs ?? 0,
+    heartbeatAt: task.heartbeatAt ?? null,
     timeoutSeconds: task.timeoutSeconds,
     budgetUsd: task.budgetUsd,
     maxTurns: task.maxTurns,
@@ -138,6 +142,7 @@ function schedulePersist(task) {
   if (task.persistTimer) return
   task.persistTimer = setTimeout(() => {
     task.persistTimer = null
+    task.heartbeatAt = nowIso()
     persistTask(task)
   }, 1000)
   if (typeof task.persistTimer.unref === 'function') task.persistTimer.unref()
@@ -176,17 +181,25 @@ function hydrateTask(raw) {
     child: null,
     timer: null,
     persistTimer: null,
+    heartbeatTimer: null,
     owned: false,
     pid: raw.pid ?? null,
   }
   // 进程已不在却还标 running：说明上次实例是崩掉/被重启的，记为中断，而不是假装还在跑
-  if (task.status === 'running' && !pidAlive(task.pid) && !pidAlive(task.workerPid)) {
+  // 判定原则：pid 死了立刻判中断；pid 还活着只有心跳严重超时（5 分钟）才判中断，
+  // 避免把「真在跑但心跳写失败」的正常任务误杀（心跳每 30 秒一次，5 分钟足够宽松）。
+  const heartbeatAt = Date.parse(raw.heartbeatAt || raw.updatedAt || raw.executionStartedAt || raw.startedAt || '')
+  const pidGone = !pidAlive(task.pid) && !pidAlive(task.workerPid)
+  const heartbeatStale = Number.isFinite(heartbeatAt) && Date.now() - heartbeatAt > HEARTBEAT_STALE_MS
+  if (task.status === 'running' && (pidGone || heartbeatStale)) {
     task.status = 'failed'
-    task.reason = task.reason ?? 'interrupted'
+    task.errorCode = 'INTERRUPTED'
+    task.reason = 'interrupted'
     if (!task.endedAt) {
       task.endedAt = nowIso()
       task.endedAtMs = Date.now()
     }
+    try { atomicJson(stateFile(task.id), serializeTask(task)) } catch {}
   }
   return task
 }
@@ -218,6 +231,7 @@ function refreshFromDisk(task) {
   if (task.owned) return
   const raw = readTask(LOG_DIR, task.id)
   Object.assign(task, hydrateTask(raw))
+  if (task.status === 'failed' && task.errorCode === 'INTERRUPTED' && raw.status === 'running') persistTask(task)
   if (task.status === 'awaiting_approval') {
     try {
       const approval = approvalRecord(LOG_DIR,task)
@@ -296,6 +310,9 @@ function progressLine(task) {
     const summary = conclusion ? ` · 结论: ${oneLine(conclusion, 90)}` : ''
     return `✅ 完成 ${elapsed}${turns} · ≈$${usd}${branch}${summary}`
   }
+  // 用户主动取消不是失败，用中性记号，避免进度行把「我取消的」说成「出错了」。
+  if (task.status === 'cancelled') return `⏹ 已取消 ${elapsed}${turns} · ≈$${usd}${branch}`
+  if (task.status === 'denied') return `⏹ 已拒绝 ${elapsed} · ${branch}`
   return `❌ 失败(${task.reason ?? 'unknown'}) ${elapsed}${turns} · ≈$${usd}${branch}`
 }
 
@@ -474,13 +491,18 @@ function killTree(task, reason) {
 
 function finish(task, code, signal) {
   if (task.status !== 'running') return
-  task.status = code === 0 && !task.reason ? 'completed' : 'failed'
+  // 取消是用户主动终止，不是失败：reason='cancelled' 时状态必须落 cancelled，
+  // 否则手机上会把「我取消的」显示成「它失败了」，让人误以为出错。
+  task.status = task.reason === 'cancelled'
+    ? 'cancelled'
+    : (code === 0 && !task.reason ? 'completed' : 'failed')
   task.exitCode = code
   task.signal = signal ?? null
   task.endedAt = nowIso()
   task.endedAtMs = Date.now()
   if (task.timer) clearTimeout(task.timer)
   if (task.controlTimer) clearInterval(task.controlTimer)
+  if (task.heartbeatTimer) clearInterval(task.heartbeatTimer)
   if (activeTaskId === task.id) activeTaskId = null
   if (task.persistTimer) {
     clearTimeout(task.persistTimer)
@@ -652,11 +674,14 @@ function spawnTask(task) {
   task.executionStartedAt=nowIso();task.executionStartedAtMs=Date.now()
   task.startedAt=task.executionStartedAt;task.startedAtMs=task.executionStartedAtMs
   task.status='running';task.owned=true;task.decoder=new StringDecoder('utf8')
+  task.heartbeatAt=nowIso()
   fs.writeFileSync(task.logFile,`# task ${id}\n# cwd ${cwd}\n# mode ${mode}\n# budget $${budgetUsd}\n# prompt:\n${prompt}\n`)
   const child=spawn(task.runnerConfig?.cliPath || CLi_PATH,cliArgs,{cwd,shell:false,detached:process.platform!=='win32',windowsHide:true,
     env:{...process.env,CLAUDE_CONFIG_DIR:task.configDir},stdio:['ignore','pipe','pipe']})
   task.child=child;task.pid=child.pid;activeTaskId=id
   persistTask(task)
+  task.heartbeatTimer=setInterval(()=>{if(task.status==='running'){task.heartbeatAt=nowIso();persistTask(task)}},30000)
+  if(typeof task.heartbeatTimer.unref==='function') task.heartbeatTimer.unref()
   child.stdout.on('data',chunk=>{consumeStdout(task,chunk);schedulePersist(task)})
   child.stderr.on('data',chunk=>{const text=chunk.toString('utf8');appendRaw(task,'stderr',text);pushTail(task,text);schedulePersist(task)})
   child.on('error',error=>{pushTail(task,error.message);task.errorCode='SPAWN_FAILED';task.reason='spawn_error';finish(task,-1,null)})
@@ -809,17 +834,18 @@ function cleanupTask(args) {
   const { repo, path: dir, branch, base } = task.worktree
   try {
     // 只有「没有任何新提交」的分支才删；有提交就保留，避免丢工作
-    let commits = null
-    try {
-      commits = Number(runGit(repo, ['rev-list', '--count', `${base}..${branch}`]) || '0')
-    } catch {
-      commits = null
+    const branchExists = !!runGit(repo, ['branch', '--list', branch]).trim()
+    let commits = branchExists ? null : 0
+    if (branchExists) try { commits = Number(runGit(repo, ['rev-list', '--count', `${base}..${branch}`]) || '0') } catch { commits = null }
+    if (fs.existsSync(dir)) {
+      try { runGit(repo, ['worktree', 'remove', '--force', dir]) }
+      catch (error) { if (fs.existsSync(dir)) throw error }
     }
-    if (fs.existsSync(dir)) runGit(repo, ['worktree', 'remove', '--force', dir])
     result.removed = true
     if (commits === 0) {
-      runGit(repo, ['branch', '-D', branch])
-      result.deletedBranch = branch
+      if (!branchExists) result.deletedBranch = branch
+      else try { runGit(repo, ['branch', '-D', branch]); result.deletedBranch = branch }
+      catch (error) { if (runGit(repo, ['branch', '--list', branch]).trim()) throw error; result.deletedBranch = branch }
     } else {
       result.keptBranch = branch
       result.commits = commits
@@ -832,7 +858,12 @@ function cleanupTask(args) {
 
 function listTasks() {
   loadTasks()
-  for(const task of tasks.values()) refreshFromDisk(task)
+  // 单个状态文件被外部删除（手工清理、disk error）不应该让整个列表失败：跳过并摘掉缓存项。
+  for(const task of [...tasks.values()]) {
+    try { refreshFromDisk(task) }
+    catch(e) { if(e.code === 'TASK_UNKNOWN') { tasks.delete(task.id); continue } throw e }
+  }
+  pruneTasks()
   const items = [...tasks.values()].map((task) => ({
     taskId: task.id,
     status: task.status,
@@ -842,8 +873,25 @@ function listTasks() {
     worktreeBranch: task.worktree?.branch ?? null,
     usd: Number(estimateUsd(task.usage, task.runnerConfig?.price || PRICE).toFixed(4)),
     reason: task.reason ?? null,
+    errorCode: task.errorCode ?? null,
+    approvedBy: task.approvedDeviceId ?? null,
+    reportedCostUsd: task.reportedCostUsd ?? null,
+    changes: task.worktree?.branch ? { branch: task.worktree.branch, worktree: task.worktree.path } : null,
   }))
   return { count: items.length, tasks: items, activeTaskId }
+}
+
+function pruneTasks() {
+  const files = [...tasks.values()].filter(t => !LIVE.has(t.status) && t.status !== 'awaiting_approval')
+    .sort((a,b) => (b.endedAtMs || b.startedAtMs) - (a.endedAtMs || a.startedAtMs))
+  const cutoff = Date.now() - RETENTION_DAYS * 86400000
+  for (const task of files) {
+    const stale = (task.endedAtMs || task.startedAtMs) < cutoff
+    const overLimit = files.indexOf(task) >= RETENTION_MAX
+    if (stale || overLimit) {
+      try { fs.unlinkSync(stateFile(task.id)); tasks.delete(task.id) } catch (e) { if (e.code !== 'ENOENT') log('retention cleanup failed:', e.message) }
+    }
+  }
 }
 
 const TOOLS = [
@@ -1001,11 +1049,18 @@ const runIndex=process.argv.indexOf('--run-task')
 const createIndex=process.argv.indexOf('--create-task')
 const cancelIndex=process.argv.indexOf('--cancel-task')
 const continueIndex=process.argv.indexOf('--continue-task')
+const cleanupIndex=process.argv.indexOf('--cleanup-task')
 if(cancelIndex>=0) {
   try {console.log(JSON.stringify(await cancelAndVerify({taskId:process.argv[cancelIndex+1]})))}
   catch(e) {console.log(JSON.stringify({code:e.code||'ERROR',error:e.message}));process.exitCode=1}
 } else if(createIndex>=0) {
   try {console.log(JSON.stringify(createHardTask(JSON.parse(fs.readFileSync(process.argv[createIndex+1],'utf8')))))}
+  catch(e) {console.log(JSON.stringify({code:e.code||'ERROR',error:e.message}));process.exitCode=1}
+} else if(cleanupIndex>=0) {
+  try {
+    const endSession=process.argv.includes('--end-session')
+    console.log(JSON.stringify(withLock(LOG_DIR,()=>cleanupTask({taskId:process.argv[cleanupIndex+1],endSession}))))
+  }
   catch(e) {console.log(JSON.stringify({code:e.code||'ERROR',error:e.message}));process.exitCode=1}
 } else if(continueIndex>=0) {
   try {
