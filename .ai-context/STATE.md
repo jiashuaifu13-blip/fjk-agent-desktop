@@ -1,11 +1,11 @@
 # STATE（动态，状态变化时更新）
 
-STATE_ID: 20261210-1900
-STATE_TOKEN: FJK-P2DONE-20261210
-HEAD_AT_SYNC: b8c735f
-UPDATED: 2026-12-10T19:00+08:00
-TASK: **P0/P1/P2 已完成并真机验证**；下一阶段 P3（去硬编码、打包分发、中继安全项）。
-      手机签名设备身份 + 批准卡端到端已通；134 项自测全绿。
+STATE_ID: 20261210-2050
+STATE_TOKEN: FJK-P3DONE-20261210
+HEAD_AT_SYNC: 6aaeabf
+UPDATED: 2026-12-10T20:50+08:00
+TASK: **P0/P1/P2/P3 代码部分已完成**；剩余为打包分发（MSI/签名）与服务器侧部署（中继限流上线、nginx 脱敏）。
+      手机签名设备身份 + 批准卡端到端已通；138 项自测全绿。
 NOTE: 本文件的 HEAD 以头部 HEAD_AT_SYNC 为唯一权威；正文其他位置出现的历史 hash 仅代表当时状态。
 
 DONE:
@@ -882,6 +882,36 @@ ROUND_P2-COMPLETE（2026-12-10，P2 可靠性收口，真机验证通过）:
   漏了 `contracts.tools` 时网关不会登记工具（本轮踩到，表现为 `UNKNOWN_TOOL`）。
 
 **未验证**：真实 npm 升级后的补丁重打流程（只用假文件验证过）。
+ROUND_P3-COMPLETE（2026-12-10，P3 配置化/自检/限流，已推送 `6aaeabf`）:
+- 交付方式：Codex 实现 → 我合并时解决冲突并修 2 处问题 → 138 项回归 + go test 全绿 → 部署验证。
+- Codex 未能提交（共享 worktree 的 index.lock 权限受限），改动留在工作区，
+  我用 `git apply --3way` 合并到主树，3 处冲突都是我 P2 修复与旧版代码的冲突，保留我方。
+
+**我修正的两个问题**
+1. 断言错误：Codex 写的「自检输出 FAIL 且进程仍运行」断言要求正常环境的 s9 实例 stderr 必须含
+   `[selfcheck] FAIL`，但 s9 环境正常永远不会有 FAIL。改为另起一个指向不存在目录的实例，
+   验证「报 FAIL 且进程不退出」的真实行为。
+2. 安全隐患：找不到仓库时原实现回退到 `os.homedir()`，等于让 Claude 默认读取范围覆盖
+   `.ssh` / `Documents` / `AppData` 整个家目录。改为回退到 `~/fjk-workspace`（自动创建）并打 WARN。
+
+**P3 交付内容**
+- 配置推导：环境变量 → 向上 8 层找 .git/package.json → `~/fjk-workspace` 兜底
+- 启动自检：workspace 可读 / git 仓库 / CLI 路径 / 日志目录可写，失败只 WARN 不退出
+- 配置摘要：`task_list.runtimeConfig` + 启动日志 `[config]` 行
+- 中继限流：两个配对端点按 IP 一分钟窗口计数，默认 10 次/分，429 + Retry-After，过期清理
+- `docs/P3-PORTABILITY.md`：换机器检查表
+
+**验证结果**
+- MCP 回归 138/138 全绿
+- `go build ./...` / `go test ./...` 通过（relay 0.175s）
+- 仓库内启动 → `workspace=D:\pet-desp`（正确）；仓库外启动 → `~/fjk-workspace` + WARN（正确）
+- 部署后网关握手 8ms
+
+**仍未做（需要人工/证书/服务器）**
+- MSI/NSIS 打包、代码签名、自动更新
+- 干净机器安装验收
+- nginx 日志脱敏（配置在服务器）
+- 中继限流需部署到公网服务器后才真生效
 ROADMAP-A（2026-12-09 定稿，当前目标：一个人用手机遥控一个工人、一次一件事）:
 - 范围决策（用户已确认）：**不做多任务并发/跨任务依赖**；规划与拆解全部交给 Claude Code 原生能力，
   我们的层只做控制面（启动/预算/隔离/批准/落盘/投递）。Agent 不该是派活决策者。
