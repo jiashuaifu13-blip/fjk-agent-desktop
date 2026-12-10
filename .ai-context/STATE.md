@@ -1,11 +1,11 @@
 # STATE（动态，状态变化时更新）
 
-STATE_ID: 20261209-2015
-STATE_TOKEN: FJK-P0DONE-20261209
-HEAD_AT_SYNC: 28691c1 (见下一次提交)
-UPDATED: 2026-12-09T20:15+08:00
-TASK: **P0 已完成并真机验证**（硬路由/结果回写/取消与过期清理）；下一阶段 P1（列表、续跑、桌面端批准）。
-      手机签名设备身份 + 批准卡端到端已通；111 项自测全绿。
+STATE_ID: 20261210-1900
+STATE_TOKEN: FJK-P2DONE-20261210
+HEAD_AT_SYNC: b8c735f
+UPDATED: 2026-12-10T19:00+08:00
+TASK: **P0/P1/P2 已完成并真机验证**；下一阶段 P3（去硬编码、打包分发、中继安全项）。
+      手机签名设备身份 + 批准卡端到端已通；134 项自测全绿。
 NOTE: 本文件的 HEAD 以头部 HEAD_AT_SYNC 为唯一权威；正文其他位置出现的历史 hash 仅代表当时状态。
 
 DONE:
@@ -852,6 +852,36 @@ ROUND_P0-COMPLETE（2026-12-09 晚，P0 收口：硬路由 / 结果回写 / 取�
 - 未验证：真机上「待批准期间第二个任务被 TASK_BUSY 拒绝」、过期待批任务自动消失（单元测试覆盖，真机未走）；
   桌面端仍无批准 UI（P1-3）；中继 17:00 前后宕机一次，已由用户拉起。
 
+ROUND_P2-COMPLETE（2026-12-10，P2 可靠性收口，真机验证通过）:
+- 提交 `b8c735f`（已推送）。134 项自测全绿。
+- 交付方式：Codex 实现 → 我验收时发现 4 个真问题并修复 → 真机 V1-V4 验证。
+
+**实机测试抓出的 4 个缺陷（全部已修）**
+1. 心跳误杀：Codex 原判「心跳 90 秒未更新即中断」，实测「活进程 + 心跳 2 分钟前」会被误判 failed。
+   改为：pid 死了立刻判中断；pid 活着需心跳超 5 分钟才判。`FJK_TASK_HEARTBEAT_STALE_MS` 可调。
+2. 插件层不收敛：收敛只在 MCP 进程内，手机任务列表直读磁盘 → 僵尸永远显示「运行中」。
+   修复：`reconcileRunning()` 下沉到 `task-store.mjs`，插件与 MCP 共用。
+3. 取消误报失败：`finish()` 把取消也标成 failed，进度行显示「❌ 失败」。
+   改为落 `cancelled`，进度行「⏹ 已取消」。
+4. cleanup 手机触达不到：它是 MCP 工具，插件没暴露，contracts 与 alsoAllow 也没登记。
+   补了 `--cleanup-task` CLI 分支 + `fjk_task_cleanup` 插件工具 + contracts + `tools.alsoAllow`。
+
+**真机验证结果**
+- V1 僵尸收敛：插件返回 failed，列表 0 个残留 running
+- V2 不阻塞：僵尸存在时能正常创建新任务
+- V3 全链路：真实 CLI 跑完 completed，花费 $0.051，分支正常
+- V4 取消+清理：`cancel → cancelled`；`cleanup → removed=true`，worktree 目录与分支都删除
+- 手机端确认：任务页僵尸显示失败、新任务能出卡
+
+**顺带清理**
+- 删除 8 个残留 worktree 及对应 `fjk/task/*` 分支（此前每跑一个任务留一个目录）
+- 收敛 1 个僵尸任务 `task_mxc01ybx_db7fe9`（pid 已死但状态 running，会永久阻塞）
+
+**部署提醒**
+- 新增插件工具必须同步四处：`TOOL_NAMES`、`contracts.tools`、`tools.alsoAllow`、安装目录拷贝。
+  漏了 `contracts.tools` 时网关不会登记工具（本轮踩到，表现为 `UNKNOWN_TOOL`）。
+
+**未验证**：真实 npm 升级后的补丁重打流程（只用假文件验证过）。
 ROADMAP-A（2026-12-09 定稿，当前目标：一个人用手机遥控一个工人、一次一件事）:
 - 范围决策（用户已确认）：**不做多任务并发/跨任务依赖**；规划与拆解全部交给 Claude Code 原生能力，
   我们的层只做控制面（启动/预算/隔离/批准/落盘/投递）。Agent 不该是派活决策者。
