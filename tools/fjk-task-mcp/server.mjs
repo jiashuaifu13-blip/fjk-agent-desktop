@@ -58,7 +58,23 @@ const RETENTION_DAYS = Math.max(0, Number(process.env.FJK_TASK_RETENTION_DAYS ||
 const RETENTION_MAX = Math.max(1, Number(process.env.FJK_TASK_RETENTION_MAX || '200'))
 const HEARTBEAT_STALE_MS = Math.max(60000, Number(process.env.FJK_TASK_HEARTBEAT_STALE_MS || String(5 * 60 * 1000)))
 const DEFAULT_ISOLATION = (process.env.FJK_TASK_ISOLATION || 'worktree').toLowerCase()
-const DEFAULT_WORKSPACE = process.env.FJK_TASK_DEFAULT_WORKSPACE || 'D:\\pet-desp'
+function deriveWorkspace() {
+  if (process.env.FJK_TASK_DEFAULT_WORKSPACE) return process.env.FJK_TASK_DEFAULT_WORKSPACE
+  let dir = process.cwd()
+  for (let i = 0; i <= 8; i++) {
+    if (fs.existsSync(path.join(dir, '.git')) || fs.existsSync(path.join(dir, 'package.json'))) return dir
+    const parent = path.dirname(dir); if (parent === dir) break; dir = parent
+  }
+  // 找不到仓库时**不能**回退到用户主目录：那等于让 Claude 的默认读取范围覆盖
+  // .ssh / Documents / AppData 等整个家目录。改用专属兜底目录，并自动创建。
+  return path.join(os.homedir(), 'fjk-workspace')
+}
+/** 兜底目录是否被启用（用于自检提示：说明当前工作区不是项目仓库）。 */
+function isFallbackWorkspace(dir) {
+  return dir === path.join(os.homedir(), 'fjk-workspace')
+}
+const DEFAULT_WORKSPACE = deriveWorkspace()
+const CLAUDE_CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
 const DEFAULT_MODE = 'plan' // Every invocation defaults to plan, regardless of historical permissions.
 const ALLOWED_ROOTS = (process.env.FJK_TASK_ALLOWED_ROOTS || '')
   .split(';')
@@ -76,6 +92,7 @@ const CLi_PATH =
   process.env.FJK_TASK_CMD ||
   process.env.CLAUDE_CLI_NAME ||
   path.join(APP_DATA, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe')
+const RUNTIME_CONFIG = Object.freeze({ workspace: DEFAULT_WORKSPACE, configDir: CLAUDE_CONFIG_DIR, cliPath: CLi_PATH })
 
 const ARGS_TEMPLATE = process.env.FJK_TASK_ARGS_JSON
   ? JSON.parse(process.env.FJK_TASK_ARGS_JSON)
@@ -566,7 +583,8 @@ function startTask(args, metadata={}) {
     startedAt:nowIso(),startedAtMs:Date.now(),createdAt:nowIso(),createdAtMs:Date.now(),
     timeoutSeconds:Math.min(Math.round(args.timeoutSeconds ?? DEFAULT_TIMEOUT),MAX_TIMEOUT),
     budgetUsd:args.budgetUsd ?? DEFAULT_BUDGET,maxTurns:Math.round(args.maxTurns ?? DEFAULT_MAX_TURNS),
-    configDir: prior?.configDir || path.resolve(process.env.CLAUDE_CONFIG_DIR || 'D:\\ClaudeData'),
+    configDir: prior?.configDir || CLAUDE_CONFIG_DIR,
+    runtimeConfig: RUNTIME_CONFIG,
     rootTaskId:prior?.rootTaskId || id,parentTaskId:prior?.id || null,recoveryFromTaskId:prior?.id || null,
     sessionState:'unknown',approvalState:'pending',approvalId:crypto.randomUUID(),
     approvalDeviceId:process.env.FJK_APPROVAL_DEVICE_ID || null,
@@ -878,7 +896,21 @@ function listTasks() {
     reportedCostUsd: task.reportedCostUsd ?? null,
     changes: task.worktree?.branch ? { branch: task.worktree.branch, worktree: task.worktree.path } : null,
   }))
-  return { count: items.length, tasks: items, activeTaskId }
+  return { count: items.length, tasks: items, activeTaskId, runtimeConfig: RUNTIME_CONFIG }
+}
+
+function selfCheck() {
+  const fail = (item, value, action) => log(`[selfcheck] FAIL ${item} ${value} ${action}`)
+  // 兜底目录不存在时自动创建，保证新机器开箱能跑（不指向家目录，避免读取范围过大）。
+  if (isFallbackWorkspace(DEFAULT_WORKSPACE)) {
+    try { fs.mkdirSync(DEFAULT_WORKSPACE, { recursive: true }) } catch {}
+    log(`[selfcheck] WARN workspace 未找到项目仓库，已回退到专属目录 ${DEFAULT_WORKSPACE}；如需使用自己的项目请设置 FJK_TASK_DEFAULT_WORKSPACE`)
+  }
+  try { if (!fs.statSync(DEFAULT_WORKSPACE).isDirectory()) throw new Error('not-directory'); fs.accessSync(DEFAULT_WORKSPACE, fs.constants.R_OK) } catch { fail('workspace', DEFAULT_WORKSPACE, '设置 FJK_TASK_DEFAULT_WORKSPACE 为可读目录') }
+  try { runGit(DEFAULT_WORKSPACE, ['rev-parse', '--is-inside-work-tree']) } catch { log(`[selfcheck] WARN git ${DEFAULT_WORKSPACE} 不是 git 仓库；worktree 隔离不可用`) }
+  if (!fs.existsSync(CLi_PATH)) fail('cliPath', CLi_PATH, '设置 FJK_TASK_CMD 或安装 Claude CLI')
+  try { fs.mkdirSync(LOG_DIR, {recursive:true}); const p=path.join(LOG_DIR, `.selfcheck-${process.pid}`); fs.writeFileSync(p, 'ok'); fs.unlinkSync(p) } catch { fail('logDir', LOG_DIR, '设置 FJK_TASK_LOG_DIR 为可写目录') }
+  log(`[config] workspace=${DEFAULT_WORKSPACE} configDir=${CLAUDE_CONFIG_DIR} cliPath=${CLi_PATH}`)
 }
 
 function pruneTasks() {
@@ -893,6 +925,7 @@ function pruneTasks() {
     }
   }
 }
+
 
 const TOOLS = [
   {
@@ -1096,5 +1129,6 @@ if(cancelIndex>=0) {
   }
   process.on('SIGINT',shutdown);process.on('SIGTERM',shutdown);process.stdin.on('end',shutdown)
   loadTasks()
+  selfCheck()
   log(`ready v=${SERVER_VERSION} cli=${CLi_PATH} logDir=${LOG_DIR}`)
 }

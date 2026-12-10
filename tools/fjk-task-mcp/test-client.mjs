@@ -63,7 +63,8 @@ function startServer(extraEnv, autoApprove = true) {
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   })
-  child.stderr.on('data', (chunk) => process.stderr.write('[server] ' + chunk.toString()))
+  let stderr = ''
+  child.stderr.on('data', (chunk) => { stderr += chunk.toString(); process.stderr.write('[server] ' + chunk.toString()) })
   const rl = readline.createInterface({ input: child.stdout })
   const pending = new Map()
   let nextId = 1
@@ -98,7 +99,7 @@ function startServer(extraEnv, autoApprove = true) {
     return response
   }
 
-  return { child, request }
+  return { child, request, getStderr: () => stderr }
 }
 
 const payloadOf = (response) => JSON.parse(response.result.content[0].text)
@@ -402,6 +403,25 @@ async function main() {
     }),
   )
   check('默认 workFolder = 仓库根', d1.workFolder === ROOT, d1.workFolder)
+  check('P3 默认工作区推导命中当前仓库根', d1.workFolder === ROOT, d1.workFolder)
+  const listedConfig = payloadOf(await s9.request('tools/call',{name:'task_list',arguments:{}})).runtimeConfig
+  check('P3 配置摘要包含 workspace 与 configDir', listedConfig?.workspace === ROOT && listedConfig?.configDir === path.join(WORK,'claude-config'), listedConfig)
+  check('P3 启动自检完成且有效目录不报 workspace FAIL', s9.getStderr().includes('[config]') && !s9.getStderr().includes('[selfcheck] FAIL workspace'), s9.getStderr())
+  // 造一个必然失败的场景：工作区指向不存在的目录，验证自检报 FAIL 但进程不退出。
+  // （原断言检查 s9 的 stderr 里必须有 FAIL，但 s9 环境是正常的，永远不会有 FAIL。）
+  const sBad = startServer({
+    FJK_TASK_CMD: process.execPath,
+    FJK_TASK_ARGS_JSON: JSON.stringify(printCwd),
+    FJK_TASK_ISOLATION: 'none',
+    FJK_TASK_DEFAULT_WORKSPACE: path.join(WORK, 'no-such-workspace-xyz'),
+    FJK_TASK_ALLOWED_ROOTS: path.join(WORK, 'no-such-workspace-xyz'),
+  })
+  await sleep(2000)
+  const badErr = sBad.getStderr()
+  check('P3 工作区不存在时自检报 FAIL 且进程不退出',
+    badErr.includes('[selfcheck] FAIL') && sBad.child.exitCode === null,
+    badErr.slice(-400))
+  sBad.child.kill()
   await sleep(2500)
   const d2 = payloadOf(
     await s9.request('tools/call', { name: 'task_status', arguments: { taskId: d1.taskId, waitSeconds: 0 } }),

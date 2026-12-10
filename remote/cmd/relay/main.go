@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,6 +30,56 @@ type Config struct {
 	Secret    string `json:"secret"`
 	StateFile string `json:"stateFile"`
 }
+type pairLimitEntry struct {
+	start time.Time
+	count int
+}
+type pairLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	entries map[string]pairLimitEntry
+}
+
+func newPairLimiter() *pairLimiter {
+	n := 10
+	if v, err := strconv.Atoi(os.Getenv("FJK_RELAY_PAIR_RATE_PER_MIN")); err == nil && v > 0 {
+		n = v
+	}
+	return &pairLimiter{limit: n, window: time.Minute, entries: map[string]pairLimitEntry{}}
+}
+func (l *pairLimiter) allow(ip string, now time.Time) (bool, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for k, e := range l.entries {
+		if now.Sub(e.start) >= l.window {
+			delete(l.entries, k)
+		}
+	}
+	e := l.entries[ip]
+	if e.start.IsZero() || now.Sub(e.start) >= l.window {
+		e = pairLimitEntry{start: now}
+	}
+	if e.count >= l.limit {
+		retry := int((l.window - now.Sub(e.start) + time.Second - 1) / time.Second)
+		if retry < 1 {
+			retry = 1
+		}
+		l.entries[ip] = e
+		return false, retry
+	}
+	e.count++
+	l.entries[ip] = e
+	return true, 0
+}
+func requestIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
 type Device struct {
 	Label    string `json:"label"`
 	IssuedAt int64  `json:"issuedAt"`
@@ -148,9 +199,9 @@ type session struct {
 	ended         bool
 }
 type hub struct {
-	mu      sync.Mutex
-	control *ws.Conn
-	current *session
+	mu       sync.Mutex
+	control  *ws.Conn
+	current  *session
 	presence controlPresence
 }
 
@@ -291,7 +342,18 @@ func pump(src, dst *ws.Conn) error {
 func newHandler(cfg *Config, h *hub) http.Handler {
 	mux := http.NewServeMux()
 	var stateMu sync.Mutex
-	mux.HandleFunc("/remote/agent/paircode", agentPairCodeHandler(cfg))
+	limiter := newPairLimiter()
+	limited := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if ok, retry := limiter.allow(requestIP(r), time.Now()); !ok {
+				w.Header().Set("Retry-After", strconv.Itoa(retry))
+				http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+				return
+			}
+			next(w, r)
+		}
+	}
+	mux.HandleFunc("/remote/agent/paircode", limited(agentPairCodeHandler(cfg)))
 	mux.HandleFunc("/remote/agent", func(w http.ResponseWriter, r *http.Request) {
 		if !agentAuthorized(cfg, r) {
 			http.Error(w, "unauthorized", 401)
@@ -388,7 +450,7 @@ func newHandler(cfg *Config, h *hub) http.Handler {
 		<-done
 		<-done
 	})
-	mux.HandleFunc("/remote/pair", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/remote/pair", limited(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", 405)
 			return
@@ -424,7 +486,7 @@ func newHandler(cfg *Config, h *hub) http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"token": issueToken(cfg.Secret, id, now.Unix()), "deviceId": id})
-	})
+	}))
 	mux.HandleFunc("/remote/health", func(w http.ResponseWriter, r *http.Request) {
 		// 桌面端 WebView 会直接 fetch 这个接口，需要 CORS；响应不含任何凭据。
 		w.Header().Set("Access-Control-Allow-Origin", "*")
