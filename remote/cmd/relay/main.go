@@ -72,7 +72,23 @@ func (l *pairLimiter) allow(ip string, now time.Time) (bool, int) {
 	l.entries[ip] = e
 	return true, 0
 }
+// requestIP 返回用于限流的客户端 IP。
+//
+// 默认只看 TCP 对端（RemoteAddr）。当部署在反向代理 / CDN 之后时，对端永远是代理地址，
+// 所有访客会被合并成同一个桶，导致正常用户被误伤——此时把 FJK_RELAY_TRUST_PROXY
+// 设为代理注入的请求头名（如 X-Real-IP），中继才采信。
+//
+// 安全边界：该开关默认关闭。只有在「中继只监听 127.0.0.1、且请求必然经过可信代理」时
+// 才应打开；否则客户端可以自行伪造该请求头来绕过限流。
 func requestIP(r *http.Request) string {
+	if header := strings.TrimSpace(os.Getenv("FJK_RELAY_TRUST_PROXY")); header != "" {
+		if v := strings.TrimSpace(r.Header.Get(header)); v != "" {
+			// 只接受合法 IP，避免把任意字符串当成 key 撑爆 entries。
+			if net.ParseIP(v) != nil {
+				return v
+			}
+		}
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil {
 		return host
